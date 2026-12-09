@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 pub mod fsr;
 mod gpu;
 mod hud;
+pub mod realsc;
 pub mod overlay;
 
 // ------------------------------------------------------------------ config
@@ -1422,6 +1423,9 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             }
             // older swap-chains the game retired but never destroyed would keep the window busy
             destroy_leftovers(dev, alloc, "backend switch: the window must be free");
+            // and any real swap-chain below them that nobody destroyed (fg/realsc.rs)
+            let n = catch_unwind(|| realsc::destroy_orphans(&[], "backend switch")).unwrap_or(0);
+            log(&format!("FG: backend switch: window free ({n} orphaned real swap-chain(s) destroyed, still recorded: {:x?})", realsc::live_list()));
             bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
             ci_used = copy.as_ptr() as *const c_void;
             if want_ffx {
@@ -1478,6 +1482,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             log(&format!("FG: new swap-chain {h:#x} has no images (real vkGetSwapchainImagesKHR -> {rc}, count {n}), attempt {attempt}"));
             destroy(h);
             destroy_leftovers(dev, alloc, "no images: the window may be held by it");
+            let _ = catch_unwind(|| realsc::destroy_orphans(&[], "the new swap-chain had no images"));
             if attempt > 3 {
                 // SAFETY: the game's output pointer.
                 unsafe { out.write_unaligned(0) };

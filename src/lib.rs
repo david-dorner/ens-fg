@@ -587,7 +587,10 @@ fn caller_is_game(ret: usize) -> bool {
 unsafe extern "system" fn gipa_impl(instance: usize, name: *const c_char, ret: usize) -> Pfn {
     let to_sl = catch_unwind(|| DEPTH.with(|d| d.get()) == 0 && caller_is_game(ret) && state().sl_gipa != 0).unwrap_or(false);
     if !to_sl {
-        return sys_gipa(instance, name);
+        let r = sys_gipa(instance, name);
+        // Streamline / FidelityFX resolving through us: real swap-chain book-keeping (fg/realsc.rs).
+        // Only a flag read here: this path runs while state() is still being initialised (slInit).
+        return if fg::SL_MODULE.load(std::sync::atomic::Ordering::SeqCst) != 0 { fg::realsc::wrap_lookup(name, r, true) } else { r };
     }
     let sl = state().sl_gipa;
     let r = DEPTH.with(|d| {
@@ -756,7 +759,8 @@ unsafe fn create_device_inner(pd: usize, ci: *const c_void, alloc: *const c_void
 unsafe extern "system" fn gdpa_impl(device: usize, name: *const c_char, ret: usize) -> Pfn {
     let to_sl = catch_unwind(|| DEPTH.with(|d| d.get()) == 0 && caller_is_game(ret) && state().sl_gdpa != 0).unwrap_or(false);
     if !to_sl {
-        return sys_gdpa(device, name);
+        let r = sys_gdpa(device, name);
+        return if fg::SL_MODULE.load(std::sync::atomic::Ordering::SeqCst) != 0 { fg::realsc::wrap_lookup(name, r, false) } else { r };
     }
     let sl = state().sl_gdpa;
     let r = DEPTH.with(|d| {

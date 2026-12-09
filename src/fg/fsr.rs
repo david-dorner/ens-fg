@@ -247,6 +247,7 @@ unsafe extern "system" fn x_create_sc(dev: usize, ci: *const c_void, al: *const 
     type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
     // SAFETY: the real System32 function (stored before this wrapper was installed), same args.
     let r = unsafe { std::mem::transmute::<usize, F>(R_CREATE_SC.load(SeqCst))(dev, ci, al, out) };
+    super::realsc::note_export_create(dev, ci, out, r);
     if recording() {
         let mut h = 0u64;
         let _ = safe_read(out as usize, bytemuck_u64(&mut h));
@@ -261,6 +262,7 @@ unsafe extern "system" fn x_create_sc(dev: usize, ci: *const c_void, al: *const 
 }
 unsafe extern "system" fn x_destroy_sc(dev: usize, sc: u64, al: *const c_void) {
     type F = unsafe extern "system" fn(usize, u64, *const c_void);
+    super::realsc::note_destroyed(sc);
     if sc != 0 {
         if let Ok(mut g) = REC_LIVE.lock() {
             g.retain(|&x| x != sc);
@@ -357,6 +359,11 @@ fn install_recorder() {
         }
     }
     log(&format!("FSR: Vulkan call recorder installed ({n}/8)"));
+}
+
+/// The System32 loader's vkDestroySwapchainKHR export (0 if the recorder is not installed).
+pub fn real_destroy_swapchain() -> usize {
+    R_DESTROY_SC.load(SeqCst)
 }
 
 /// Real System32 vkGetSwapchainImagesKHR count of a swap-chain (bypasses Streamline). None = the
@@ -776,6 +783,7 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
             log(&format!("FSR: destroying the real swap-chain {h:#x} FidelityFX left behind"));
             type FD = unsafe extern "system" fn(usize, u64, *const c_void);
             let d = R_DESTROY_SC.load(SeqCst);
+            super::realsc::note_destroyed(h);
             if d != 0 {
                 // SAFETY: real System32 vkDestroySwapchainKHR on a swap-chain FidelityFX created
                 // on this device and no longer owns (its create failed).
