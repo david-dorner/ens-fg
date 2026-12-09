@@ -96,7 +96,9 @@ powershell -File tools\selftest.ps1       # optional, local only
 The shaders only need recompiling if you change them
 (`glslc --target-env=vulkan1.1 -O shaders/x.comp -o shaders/x.spv`, from the Vulkan SDK).
 
-Pushing a tag `v*` makes GitHub Actions build the zip and attach it to a GitHub Release.
+To release: bump `version` in `Cargo.toml`, add a `## [x.y.z]` section to
+[`CHANGELOG.md`](CHANGELOG.md), commit, then push a tag `vx.y.z`. GitHub Actions builds the zip
+and publishes a GitHub Release whose notes are that changelog section (the build fails without one).
 
 ## Third-party components
 

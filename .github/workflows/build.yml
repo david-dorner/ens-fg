@@ -37,12 +37,21 @@ jobs:
             target
           key: cargo-${{ hashFiles('Cargo.lock') }}
 
-      - name: Check tag matches Cargo.toml version
+      - name: Check tag matches Cargo.toml version and has a changelog entry
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           if ("v$ver" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} does not match Cargo.toml version $ver" }
+          # release notes = the CHANGELOG.md section of this version (up to the next "## [")
+          $lines = Get-Content CHANGELOG.md
+          $start = [array]::FindIndex($lines, [Predicate[string]]{ param($l) $l -match "^## \[$([regex]::Escape($ver))\]" })
+          if ($start -lt 0) { throw "CHANGELOG.md has no section '## [$ver]'" }
+          $end = $lines.Count
+          for ($i = $start + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^## \[') { $end = $i; break } }
+          $body = ($lines[($start + 1)..($end - 1)] -join "`n").Trim()
+          if (-not $body) { throw "CHANGELOG.md section '## [$ver]' is empty" }
+          Set-Content -Path release-notes.md -Value $body -Encoding utf8
 
       - name: Package (fetch + verify third-party, build, zip)
         shell: pwsh
@@ -61,7 +70,14 @@ jobs:
         run: |
           $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
           $hash = (Get-FileHash -Algorithm SHA256 $zip.FullName).Hash.ToLowerInvariant()
+          $changes = Get-Content release-notes.md -Raw
           $notes = @"
+          ## Changes
+
+          $changes
+
+          ## Install
+
           Extract the zip into the Enshrouded game folder (the folder with enshrouded.exe). See README.txt inside the zip.
 
           SHA-256 of $($zip.Name): ``$hash``
