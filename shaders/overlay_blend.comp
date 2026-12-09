@@ -1,0 +1,15 @@
+// Blends the FPS overlay (straight-alpha RGBA8 pixels in a storage buffer) OVER the game's UI
+// image (RGBA8, premultiplied "over"), so menus / HUD under the box stay visible through it.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform image2D ui;
+layout(set = 0, binding = 1) readonly buffer Pixels { uint px[]; };
+layout(push_constant) uniform Params { ivec2 origin; ivec2 size; uint first; } pc;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+    vec4 o = unpackUnorm4x8(px[pc.first + uint(p.y * pc.size.x + p.x)]);
+    ivec2 q = pc.origin + p;
+    vec4 u = imageLoad(ui, q);
+    imageStore(ui, q, vec4(o.rgb * o.a + u.rgb * (1.0 - o.a), o.a + u.a * (1.0 - o.a)));
+}

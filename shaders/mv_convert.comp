@@ -1,0 +1,13 @@
+// Copies the game's motion vectors (R16G16_SNORM, sampled) into an R16G16_SFLOAT storage image
+// for FidelityFX frame generation, which has no SNORM motion-vector format. Values are unchanged
+// (UV-space offsets); the scale to pixels is passed to FidelityFX as motionVectorScale.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D src_mv;
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D dst_mv;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(dst_mv);
+    if (p.x >= sz.x || p.y >= sz.y) return;
+    imageStore(dst_mv, p, vec4(texelFetch(src_mv, p, 0).xy, 0.0, 0.0));
+}

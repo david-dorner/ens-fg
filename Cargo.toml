@@ -1,0 +1,16 @@
+[package]
+name = "ens_fg"
+version = "1.0.0"
+description = "EnshroudedFrameGen: DLSS Frame Generation 2x-6x, AMD FSR Frame Generation, DLSS model selection and an FPS overlay for Enshrouded (proxy vulkan-1.dll)"
+edition = "2021"
+
+[lib]
+name = "vulkan_1"
+crate-type = ["cdylib"]
+
+[dependencies]
+
+[profile.release]
+panic = "unwind"
+opt-level = 2
+debug = 1
