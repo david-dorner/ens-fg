@@ -1,4 +1,4 @@
-EnshroudedFrameGen 1.0.0
+EnshroudedFrameGen 1.0.1
 ========================
 https://github.com/david-dorner/ens-fg
 
