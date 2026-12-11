@@ -1,4 +1,4 @@
-EnshroudedFrameGen 1.0.1
+EnshroudedFrameGen 1.1.0
 ========================
 https://github.com/david-dorner/ens-fg
 
@@ -8,7 +8,7 @@ Adds to Enshrouded:
   * FPS overlay (top left): "game fps / shown fps", updated every second
 
 Frame generation works with whatever anti-aliasing / upscaler you pick in the game.
-Made for Enshrouded build 25988036 (see "Game updates" below).
+Made for Enshrouded Steam builds 27234833 and 25988036 (see "Game updates" below).
 
 
 Requirements
@@ -68,8 +68,10 @@ Hotkeys (only while the game window is in front):
 Change them in Mods\EnshroudedFrameGen\ens-fg.ini (fg_hotkey, overlay_hotkey; hex
 virtual-key codes, e.g. 79 = F10).
 
-Latency: on NVIDIA cards the mod switches on NVIDIA Reflex (low-latency mode) while it
-is active. fg_reflex=0 in ens-fg.ini turns that off.
+Latency: while frame generation is on, NVIDIA Reflex is always on; your Boost choice and
+the game's FPS limit still apply. With it off, the game's own Reflex setting counts. On
+game versions without that setting the mod switches Reflex on by itself.
+fg_reflex=0 in ens-fg.ini keeps the mod away from Reflex.
 
 HUD: with HDR on, the HUD stays sharp in generated frames (DLSS FG and FSR FG). With HDR
 off, the HUD is part of the image frame generation works on and can shimmer slightly

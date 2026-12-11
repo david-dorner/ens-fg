@@ -42,6 +42,7 @@ mod dlss;
 mod exports;
 mod fg;
 mod game;
+mod layout;
 mod patch;
 
 type HMODULE = *mut c_void;
@@ -262,7 +263,7 @@ const INI_KEYS: [(&str, &str, &str); 15] = [
     ("verbose", "0", "# verbose=1 writes detailed logs (ens-fg.log, sl.log in this folder) for troubleshooting"),
     ("ignore_crash_guard", "0", "# ignore_crash_guard=1 loads Streamline even if the last session ended early"),
     ("fg_tag_copy", "0", "# advanced: fg_tag_copy=1 lets Streamline copy depth/motion vectors right away"),
-    ("fg_reflex", "1", "# advanced: NVIDIA Reflex low-latency mode while Streamline is active"),
+    ("fg_reflex", "1", "# advanced: let the mod run NVIDIA Reflex (needed by DLSS FG)"),
 ];
 
 fn read_cfg(fg: &Path) -> Cfg {

@@ -23,6 +23,7 @@ pub mod fsr;
 mod gpu;
 mod hud;
 pub mod realsc;
+mod reflex;
 pub mod overlay;
 
 // ------------------------------------------------------------------ config
@@ -38,15 +39,16 @@ pub struct FgCfg {
     pub tag_copy: bool,
     pub cam_delay: bool,
     pub reflex: bool,
-    /// VSync was on before frame generation forced it off (restored when FG goes Off)
-    pub vsync_before: bool,
+    /// VSync setting before frame generation forced it off, restored when FG goes Off
+    /// (0 = was off; newer game builds have more than one "on" value)
+    pub vsync_before: u32,
     /// FPS overlay shown at start / its toggle key
     pub overlay: bool,
     pub overlay_hotkey: i32,
 }
 pub static CFG: OnceLock<FgCfg> = OnceLock::new();
 fn cfg() -> &'static FgCfg {
-    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: false, overlay: false, overlay_hotkey: 0x78 })
+    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, overlay: false, overlay_hotkey: 0x78 })
 }
 pub fn read_fg_cfg(txt: &str) -> FgCfg {
     let get = |k: &str| txt.lines().filter_map(|l| l.split_once('=')).find(|(a, _)| a.trim() == k).map(|(_, v)| v.trim().to_string());
@@ -74,7 +76,7 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
         tag_copy: b("fg_tag_copy", false),
         cam_delay: b("fg_cam_delay", false),
         reflex: b("fg_reflex", true),
-        vsync_before: b("fg_vsync_before", false),
+        vsync_before: get("fg_vsync_before").and_then(|v| v.parse().ok()).filter(|v| *v <= 2).unwrap_or(0),
         overlay: b("overlay", false),
         overlay_hotkey: key("overlay_hotkey", 0x78),
     }
@@ -268,6 +270,7 @@ struct Sl {
     set_tag: FnSetTag,
     set_consts: FnSetConsts,
     sleep: Option<FnSleep>,
+    reflex_opt: Option<FnReflexOpt>,
     marker: Option<FnMarker>,
     dlssg_set: Option<FnDlssgSet>,
     dlssg_state: Option<FnDlssgState>,
@@ -286,6 +289,9 @@ fn in_sl<R>(f: impl FnOnce() -> R) -> R {
 }
 
 fn sl() -> Option<&'static Sl> {
+    if SL_DOWN.load(SeqCst) {
+        return None;
+    }
     SL_FUNCS
         .get_or_init(|| {
             let m = SL_MODULE.load(SeqCst) as HMODULE;
@@ -309,17 +315,12 @@ fn sl() -> Option<&'static Sl> {
             let dstate = feat(K_FEATURE_DLSS_G, c"slDLSSGGetState");
             // SAFETY (all transmutes below): non-zero pointers returned by slGetFeatureFunction
             // for exactly these documented function names / signatures.
-            if ropt != 0 && cfg().reflex {
-                let f: FnReflexOpt = unsafe { std::mem::transmute(ropt) };
-                let o = ReflexOptions { b: base(G_REFLEX_OPT, 1), mode: 1, frame_limit_us: 0, use_markers: 0, virtual_key: 0, id_thread: 0 };
-                let r = in_sl(|| unsafe { f(&o) });
-                log(&format!("FG: slReflexSetOptions(eLowLatency) -> {r}"));
-            }
             Some(Sl {
                 token: unsafe { std::mem::transmute::<usize, FnToken>(t) },
                 set_tag: unsafe { std::mem::transmute::<usize, FnSetTag>(st) },
                 set_consts: unsafe { std::mem::transmute::<usize, FnSetConsts>(sc) },
                 sleep: (sleep != 0).then(|| unsafe { std::mem::transmute::<usize, FnSleep>(sleep) }),
+                reflex_opt: (ropt != 0).then(|| unsafe { std::mem::transmute::<usize, FnReflexOpt>(ropt) }),
                 marker: (marker != 0).then(|| unsafe { std::mem::transmute::<usize, FnMarker>(marker) }),
                 dlssg_set: (dset != 0).then(|| unsafe { std::mem::transmute::<usize, FnDlssgSet>(dset) }),
                 dlssg_state: (dstate != 0).then(|| unsafe { std::mem::transmute::<usize, FnDlssgState>(dstate) }),
@@ -402,7 +403,7 @@ fn ensure_token(fr: &mut Frame, s: &Sl) -> bool {
     true
 }
 fn marker(fr: &Frame, s: &Sl, m: u32) {
-    if let (Some(f), true) = (s.marker, fr.token != 0) {
+    if let (Some(f), true) = (s.marker, fr.token != 0 && reflex::mod_drives()) {
         // SAFETY: valid token from slGetNewFrameToken; documented signature.
         in_sl(|| unsafe { f(m, fr.token) });
     }
@@ -601,26 +602,30 @@ fn fg_selected() -> bool {
 pub enum VsyncAction {
     PassThrough,
     Lock,
-    Restore,
+    /// write this value back once
+    Restore(u32),
 }
-static VSYNC_BEFORE: OnceLock<AtomicBool> = OnceLock::new();
-fn vsync_before() -> &'static AtomicBool {
-    VSYNC_BEFORE.get_or_init(|| AtomicBool::new(cfg().vsync_before))
+static VSYNC_BEFORE: OnceLock<AtomicU32> = OnceLock::new();
+fn vsync_before() -> &'static AtomicU32 {
+    VSYNC_BEFORE.get_or_init(|| AtomicU32::new(cfg().vsync_before))
 }
 /// Decides what the VSync menu row does this UI frame (`cur` = the game's current value).
 pub fn vsync_action(cur: u32) -> VsyncAction {
     if fg_selected() {
-        if cur != 0 && !vsync_before().swap(true, SeqCst) {
+        if (1..=2).contains(&cur) && vsync_before().compare_exchange(0, cur, SeqCst, SeqCst).is_ok() {
             log("FG: VSync was on -> switched off and locked while frame generation is on (restored when it is Off)");
-            set_ini("fg_vsync_before", "1", "# VSync was on before frame generation locked it (restored automatically)");
+            set_ini("fg_vsync_before", &cur.to_string(), "# VSync setting before frame generation locked it (restored automatically)");
         }
         VsyncAction::Lock
-    } else if vsync_before().swap(false, SeqCst) {
-        log("FG: frame generation Off -> VSync restored");
-        set_ini("fg_vsync_before", "0", "");
-        VsyncAction::Restore
     } else {
-        VsyncAction::PassThrough
+        match vsync_before().swap(0, SeqCst) {
+            0 => VsyncAction::PassThrough,
+            v => {
+                log("FG: frame generation Off -> VSync restored");
+                set_ini("fg_vsync_before", "0", "");
+                VsyncAction::Restore(v)
+            }
+        }
     }
 }
 
@@ -676,6 +681,7 @@ fn key_down(vk: i32) -> bool {
 
 fn pre_present() {
     with_frame(|fr, s| {
+        reflex::sync(s);
         if !ensure_token(fr, s) {
             return;
         }
@@ -780,7 +786,8 @@ fn post_present() {
         if !ensure_token(fr, s) {
             return;
         }
-        if let Some(f) = s.sleep {
+        reflex::sync(s);
+        if let Some(f) = s.sleep.filter(|_| reflex::mod_drives()) {
             // SAFETY: valid token; documented signature.
             let r = in_sl(|| unsafe { f(fr.token) });
             if r != 0 && fr.n < 5 {
@@ -990,7 +997,8 @@ const W_GET_QUEUE2: usize = 12;
 const W_WAIT_PRESENT2: usize = 13;
 const W_WAIT_PRESENT: usize = 14;
 const W_SET_HDR: usize = 15;
-static ORIG: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+const W_DESTROY_SURFACE: usize = 16;
+static ORIG: [AtomicUsize; 17] = [const { AtomicUsize::new(0) }; 17];
 const VK_SUBOPTIMAL_KHR: i32 = 1000001003;
 const VK_ERROR_OUT_OF_DATE_KHR: i32 = -1000001004;
 
@@ -1001,6 +1009,9 @@ pub fn wrap(name: &str, r: Pfn) -> Pfn {
         return r;
     }
     if let Some(w) = hud::wrap(name, r) {
+        return w;
+    }
+    if let Some(w) = reflex::wrap(name, r) {
         return w;
     }
     let (slot, w) = match name {
@@ -1021,6 +1032,7 @@ pub fn wrap(name: &str, r: Pfn) -> Pfn {
         "vkWaitForPresent2KHR" => (W_WAIT_PRESENT2, w_wait_present2 as *const () as usize),
         "vkWaitForPresentKHR" => (W_WAIT_PRESENT, w_wait_present as *const () as usize),
         "vkSetHdrMetadataEXT" => (W_SET_HDR, w_set_hdr as *const () as usize),
+        "vkDestroySurfaceKHR" => (W_DESTROY_SURFACE, w_destroy_surface as *const () as usize),
         _ => return r,
     };
     if r == w {
@@ -1038,14 +1050,44 @@ fn orig(slot: usize) -> usize {
     ORIG[slot].load(Acquire)
 }
 
+/// Set once Streamline has been shut down: nothing may call into it afterwards.
+static SL_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// slShutdown, while the game's device still exists (NVIDIA: "call slShutdown() before
+/// destroying devices"). Without it the DLSS FG plugin releases its GPU objects when the process
+/// unloads it, long after the device is gone, and the driver crashes on every exit.
+fn shutdown_streamline(dev: usize) {
+    // only for the device the game renders with (the one it made swap-chains on)
+    if dev != crate::DEVICE.load(SeqCst) || SWAP_FMT.load(SeqCst) == 0 {
+        return;
+    }
+    let f = proc(SL_MODULE.load(SeqCst) as HMODULE, "slShutdown");
+    if f == 0 {
+        log("FG: slShutdown not found");
+        return;
+    }
+    // held across the call so no other thread is inside a Streamline function meanwhile
+    let _frame = FRAME.lock();
+    if SL_DOWN.swap(true, SeqCst) {
+        return;
+    }
+    ACTIVE.store(false, SeqCst);
+    log("FG: the game destroys its device: shutting Streamline down first");
+    // SAFETY: documented sl.interposer export, sl::Result slShutdown().
+    let r = in_sl(|| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(f)() });
+    log(&format!("FG: slShutdown -> {r} (0 = eOk)"));
+}
+
 /// The game destroys its device only on an orderly shutdown (never after a crash): a session
 /// that ends this way is not a crash, even if it lasted less than the guard's 15 s.
 unsafe extern "system" fn w_destroy_device(dev: usize, alloc: *const c_void) {
     let _ = catch_unwind(crate::guard_clean_exit);
+    let _ = catch_unwind(|| flush_deferred("the game destroys its device"));
     // a FidelityFX swap-chain still alive (the game did not destroy it): it goes first
     if fsr::active() {
         fsr::teardown(dev, "the game destroys its device");
     }
+    let _ = catch_unwind(|| shutdown_streamline(dev));
     // SAFETY: Streamline's vkDestroyDevice, original arguments.
     unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void)>(orig(W_DESTROY_DEVICE))(dev, alloc) }
 }
@@ -1135,6 +1177,10 @@ unsafe extern "system" fn w_get_images(dev: usize, sc: u64, count: *mut u32, ima
 /// leaves alive keeps the window "in use": a new swap-chain without oldSwapchain then fails).
 static LIVE_SC: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+fn swapchain_alive(sc: u64) -> bool {
+    LIVE_SC.lock().map(|g| g.contains(&sc)).unwrap_or(false)
+}
+
 fn live_remove(sc: u64) {
     if let Ok(mut g) = LIVE_SC.lock() {
         g.retain(|&x| x != sc);
@@ -1159,6 +1205,49 @@ fn destroy_leftovers(dev: usize, alloc: *const c_void, why: &str) {
     }
 }
 
+// ------------------------------------------------------------------ deferred destroy
+// Under Streamline, destroying the swap-chain and then creating a new one WITHOUT oldSwapchain
+// can leave the window unusable: the driver refuses every new swap-chain (the game build of
+// 2026-12 does exactly this for its SDR -> HDR switch at start-up and could not start; the
+// same pattern froze some FG backend switches). Creating the new swap-chain WITH the old one as
+// oldSwapchain (what the earlier game build did) always worked. So the game's destroy of a
+// Streamline swap-chain is held back until its next vkCreateSwapchainKHR, which then retires it
+// through oldSwapchain and destroys it right after. Anything else that needs it gone first
+// (backend switch, vkDestroyDevice, vkDestroySurfaceKHR) destroys it at that point.
+struct Deferred {
+    sc: u64,
+    dev: usize,
+    alloc: usize,
+}
+static DEFERRED: Mutex<Option<Deferred>> = Mutex::new(None);
+
+fn take_deferred() -> Option<Deferred> {
+    DEFERRED.lock().ok().and_then(|mut g| g.take())
+}
+
+fn destroy_now(d: &Deferred, why: &str) {
+    type F = unsafe extern "system" fn(usize, u64, *const c_void);
+    // SAFETY: Streamline's vkDestroySwapchainKHR on the swap-chain the game itself asked to destroy
+    // (it no longer uses it), on the device and with the allocator the game passed then.
+    unsafe { std::mem::transmute::<usize, F>(orig(W_DESTROY_SWAPCHAIN))(d.dev, d.sc, d.alloc as *const c_void) };
+    log(&format!("FG: swap-chain {:#x} destroyed now ({why})", d.sc));
+}
+
+/// Destroys a held-back swap-chain, if any.
+fn flush_deferred(why: &str) {
+    if let Some(d) = take_deferred() {
+        destroy_now(&d, why);
+    }
+}
+
+unsafe extern "system" fn w_destroy_surface(instance: usize, surface: u64, alloc: *const c_void) {
+    // a swap-chain must be destroyed before its surface
+    let _ = catch_unwind(|| flush_deferred("the game destroys the window surface"));
+    type F = unsafe extern "system" fn(usize, u64, *const c_void);
+    // SAFETY: Streamline's vkDestroySurfaceKHR, original arguments.
+    unsafe { std::mem::transmute::<usize, F>(orig(W_DESTROY_SURFACE))(instance, surface, alloc) }
+}
+
 unsafe extern "system" fn w_destroy_swapchain(dev: usize, sc: u64, alloc: *const c_void) {
     if sc != 0 {
         let known = LIVE_SC.lock().map(|g| g.contains(&sc)).unwrap_or(false);
@@ -1173,6 +1262,15 @@ unsafe extern "system" fn w_destroy_swapchain(dev: usize, sc: u64, alloc: *const
     }
     if fsr::owns(sc) {
         fsr::teardown(dev, "the game destroyed its swap-chain");
+        return;
+    }
+    if sc != 0 && orig(W_CREATE_SWAPCHAIN) != 0 {
+        // hold it back for the next create (see above); an older held-back one goes now
+        let prev = DEFERRED.lock().ok().and_then(|mut g| g.replace(Deferred { sc, dev, alloc: alloc as usize }));
+        if let Some(p) = prev {
+            destroy_now(&p, "a newer swap-chain is held back");
+        }
+        log(&format!("FG: the game destroys swap-chain {sc:#x}: held back until its next swap-chain, which replaces it"));
         return;
     }
     type F = unsafe extern "system" fn(usize, u64, *const c_void);
@@ -1396,8 +1494,11 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
         }
     }
     // FSR FG: FidelityFX makes the swap-chain (or a switch away from FidelityFX is due). A window
-    // has only one swap-chain: the old one is destroyed first (after the GPU is idle) and the
-    // game's own destroy of it later does nothing (DEAD).
+    // has only one swap-chain. Towards FidelityFX, the Streamline swap-chain holding the window
+    // is NOT destroyed first: the driver then sometimes never frees the window (every later
+    // create fails: frozen picture). It is handed over as oldSwapchain of FidelityFX's real
+    // swap-chain and destroyed right after. Everything else is destroyed first (GPU idle). The
+    // game's own later destroy of an old one does nothing (DEAD).
     if u32::from_le_bytes(bytes[0..4].try_into().unwrap_or_default()) == 1000001000 {
         let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
         let want_ffx = catch_unwind(|| fsr::want_chain(effective_backend())).unwrap_or(false);
@@ -1406,26 +1507,41 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             if let Some(v) = gpu::Vk::get() {
                 gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
             }
+            // the Streamline swap-chain that holds the window: the one the game names, else the
+            // one it destroyed just before (held back, see "deferred destroy")
+            let mut holder: Option<Deferred> = None;
             if old != 0 {
                 if old_ffx {
                     fsr::teardown(dev, "the game re-creates its swap-chain");
                 } else {
-                    type FD = unsafe extern "system" fn(usize, u64, *const c_void);
-                    // SAFETY: Streamline's vkDestroySwapchainKHR on the game's old swap-chain,
-                    // which the game no longer uses (it is re-creating it, GPU idle).
-                    unsafe { std::mem::transmute::<usize, FD>(orig(W_DESTROY_SWAPCHAIN))(dev, old, alloc) };
+                    holder = Some(Deferred { sc: old, dev, alloc: alloc as usize });
                 }
                 if let Ok(mut g) = DEAD.lock() {
                     g.push(old);
                 }
                 live_remove(old);
-                log(&format!("FG: old swap-chain {old:#x} destroyed for the backend switch"));
             }
+            if let Some(d) = take_deferred() {
+                if holder.is_none() && d.dev == dev {
+                    holder = Some(d);
+                } else {
+                    destroy_now(&d, "backend switch");
+                }
+            }
+            // handed over only towards FidelityFX, and only if it is a real swap-chain of this
+            // surface; otherwise destroyed now
+            let surface = u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap_or_default());
+            if holder.as_ref().is_some_and(|h| !want_ffx || !realsc::is_live(h.sc, surface)) {
+                if let Some(h) = holder.take() {
+                    destroy_now(&h, "backend switch: the window must be free");
+                }
+            }
+            let keep: Vec<u64> = holder.iter().map(|h| h.sc).collect();
             // older swap-chains the game retired but never destroyed would keep the window busy
             destroy_leftovers(dev, alloc, "backend switch: the window must be free");
             // and any real swap-chain below them that nobody destroyed (fg/realsc.rs)
-            let n = catch_unwind(|| realsc::destroy_orphans(&[], "backend switch")).unwrap_or(0);
-            log(&format!("FG: backend switch: window free ({n} orphaned real swap-chain(s) destroyed, still recorded: {:x?})", realsc::live_list()));
+            let n = catch_unwind(|| realsc::destroy_orphans(&keep, "backend switch")).unwrap_or(0);
+            log(&format!("FG: backend switch: {n} orphaned real swap-chain(s) destroyed, to be handed over: {keep:x?}, recorded: {:x?}", realsc::live_list()));
             bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
             ci_used = copy.as_ptr() as *const c_void;
             if want_ffx {
@@ -1433,7 +1549,14 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
                 for (k, w) in c13.iter_mut().enumerate() {
                     *w = u64::from_le_bytes(bytes[k * 8..k * 8 + 8].try_into().unwrap_or_default());
                 }
-                if let Some(h) = fsr::create_chain(dev, &c13) {
+                fsr::hand_over(keep.first().copied().unwrap_or(0));
+                let made = fsr::create_chain(dev, &c13);
+                fsr::hand_over(0);
+                // retired by the new swap-chain (or the create failed): destroyed either way
+                if let Some(h) = holder.take() {
+                    destroy_now(&h, if made.is_some() { "replaced by the FidelityFX swap-chain" } else { "the FidelityFX swap-chain failed" });
+                }
+                if let Some(h) = made {
                     if !out.is_null() {
                         // SAFETY: the game's output pointer for the new swap-chain handle.
                         unsafe { out.write_unaligned(h) };
@@ -1448,8 +1571,28 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
         }
     }
     let f = unsafe { std::mem::transmute::<usize, F>(orig(W_CREATE_SWAPCHAIN)) };
+    // the swap-chain the game destroyed just before is retired through oldSwapchain (see
+    // "deferred destroy"), then destroyed
+    let mut retire: Option<Deferred> = None;
+    if let Some(d) = take_deferred() {
+        let full = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or_default()) == 1000001000;
+        let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
+        if full && old == 0 && d.dev == dev {
+            bytes[0x60..0x68].copy_from_slice(&d.sc.to_le_bytes());
+            ci_used = copy.as_ptr() as *const c_void;
+            log(&format!("FG: new swap-chain replaces {:#x} (passed as oldSwapchain)", d.sc));
+            retire = Some(d);
+        } else {
+            destroy_now(&d, "the new swap-chain names its own oldSwapchain");
+        }
+    }
     // SAFETY: Streamline's vkCreateSwapchainKHR; ci_used is the game's struct or our full copy.
     let mut r = unsafe { f(dev, ci_used, alloc, out) };
+    if let Some(d) = retire.take() {
+        // retired (or the create failed): destroy it either way, later attempts go without it
+        destroy_now(&d, if r == 0 { "retired by the new swap-chain" } else { "the new swap-chain failed" });
+        bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
+    }
     let mut has_dst = r == 0;
     if r != 0 && added_dst {
         log(&format!("FG: vkCreateSwapchainKHR with TRANSFER_DST -> {r}; retrying with the game's usage flags"));

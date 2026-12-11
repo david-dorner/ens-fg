@@ -66,6 +66,34 @@ fn note_created(dev: usize, ci: *const c_void, out: *mut u64, via: &'static str)
     }));
 }
 
+/// A real create failed: log what was asked for, so the reason shows in the log.
+fn note_failed(ci: *const c_void, r: i32, via: &'static str) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let mut b = [0u8; 0x68];
+        if ci.is_null() || !safe_read(ci as usize, &mut b) {
+            log(&format!("FG: real vkCreateSwapchainKHR through {via} FAILED ({r})"));
+            return;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default());
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or_default());
+        // pNext chain: sType of each struct (bounded walk, every read checked)
+        let mut chain = Vec::new();
+        let mut next = u64_at(8) as usize;
+        while next != 0 && chain.len() < 8 {
+            let mut h = [0u8; 16];
+            if !safe_read(next, &mut h) {
+                break;
+            }
+            chain.push(u32::from_le_bytes(h[0..4].try_into().unwrap_or_default()));
+            next = u64::from_le_bytes(h[8..16].try_into().unwrap_or_default()) as usize;
+        }
+        log(&format!(
+            "FG: real vkCreateSwapchainKHR through {via} FAILED ({r}): flags {:#x}, surface {:#x}, images {}, format {}, colour space {}, {}x{}, usage {:#x}, present mode {}, oldSwapchain {:#x}, pNext sTypes {chain:?}",
+            u32_at(0x10), u64_at(0x18), u32_at(0x20), u32_at(0x24), u32_at(0x28), u32_at(0x2c), u32_at(0x30), u32_at(0x38), u32_at(0x58), u64_at(0x60)
+        ));
+    }));
+}
+
 /// A real swap-chain was destroyed (by anyone, through a tracked path or by us).
 pub fn note_destroyed(handle: u64) {
     if handle == 0 {
@@ -95,6 +123,8 @@ macro_rules! pair {
             let r = unsafe { std::mem::transmute::<usize, FnCreate>($rc.load(SeqCst))(dev, ci, al, out) };
             if r == 0 {
                 note_created(dev, ci, out, $via);
+            } else {
+                note_failed(ci, r, $via);
             }
             r
         }
@@ -139,6 +169,8 @@ pub fn wrap_lookup(name: *const c_char, real: usize, instance_path: bool) -> usi
 pub fn note_export_create(dev: usize, ci: *const c_void, out: *mut u64, r: i32) {
     if r == 0 {
         note_created(dev, ci, out, "vulkan-1 export");
+    } else {
+        note_failed(ci, r, "vulkan-1 export");
     }
 }
 
@@ -180,6 +212,11 @@ pub fn destroy_orphans(keep: &[u64], why: &str) -> usize {
         unsafe { std::mem::transmute::<usize, FnDestroy>(destroy)(r.dev, r.handle, std::ptr::null()) };
     }
     orphans.len()
+}
+
+/// Whether `handle` is a recorded real swap-chain on `surface`.
+pub fn is_live(handle: u64, surface: u64) -> bool {
+    LIVE.lock().map(|g| g.iter().any(|r| r.handle == handle && r.surface == surface)).unwrap_or(false)
 }
 
 /// Handles of the recorded real swap-chains (log only).

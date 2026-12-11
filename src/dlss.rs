@@ -1,7 +1,8 @@
 //! DLSS model (preset) selection: a "DLSS Model" row under the DLSS quality row (and under
 //! Anti-Aliasing when DLAA is selected) with Auto / M / L / K / J, applied instantly.
 //!
-//! How the game does it (static analysis of build 25988036):
+//! How the game does it (static analysis; the addresses below are build 25988036's, the code is
+//! the same in later builds, see layout.rs):
 //!   * The game creates the DLSS feature in its "DLSS Initialize" render command: five
 //!     NVSDK_NGX_Parameter_SetUI calls (helper 0x1412d0870) for DLSS.Hint.Render.Preset.{DLAA,
 //!     Quality,Balanced,Performance,UltraPerformance}, all with ctx+0xd4 which is always 0
@@ -67,21 +68,9 @@ static PENDING: Mutex<Vec<(usize, u64, std::time::Instant)>> = Mutex::new(Vec::n
 const DEFER_EVALS: u64 = 16;
 const DEFER_TIME: std::time::Duration = std::time::Duration::from_millis(1000);
 
-const SIG_CREATE: &str = "4C 8D 8F E8 00 00 00 4C 8B C3 41 8B D5 49 8B CC E8 ?? ?? ?? ?? 8B C8 81 E1 00 00 F0 FF 81 F9 00 00 D0 BA";
-const SIG_FRAME: &str = "00 00 48 89 B5 A8 11 00 00 48 8D 8D 50 85 00 00 E8 ?? ?? ?? ?? 48 8D 8D 20 26 00 00 E8 ?? ?? ?? ??";
-const SIG_MENU: &str = "00 01 00 00 00 F2 0F 10 44 24 60 F2 0F 11 40 18 E8 ?? ?? ?? ?? 0A D8 F6 07 40 0F 84 ?? ?? ?? ??";
-/// one of the game's SetUI(params, "DLSS.Hint.Render.Preset.Quality", ...) calls, at +25
-/// `call ReleaseFeature(ctx+0xe8 handle)` in the DLSS Initialize command, at +16
-const SIG_RELEASE: &str = "35 7E 2B F3 FF 41 BD 01 00 00 00 48 85 C9 74 77 E8 ?? ?? ?? ?? 8B C8 81 E1 00 00 F0 FF 81 F9 00 00 D0 BA";
-/// `call EvaluateFeature(cmd, handle, params, ..)` (every DLSS frame, same thread), at +16
-const SIG_EVAL: &str = "00 48 8B 90 E8 ?? ?? ?? ?? 0F 11 85 00 02 00 00 E8 ?? ?? ?? ?? 44 0F 28 84 24 40 12 00 00 8B C8";
-/// `call NVSDK_NGX_VULKAN_Init` (0x140fbd4db -> 0x1412d1e20): the game's NGX initialisation.
-/// version 0x15 -> [rsp+40], &FeatureCommonInfo -> [rsp+38], application id 0x061a3da3 -> ecx
-const SIG_NGX_INIT: &str = "C7 44 24 40 ?? 00 00 00 0F 57 C0 48 89 44 24 38 B9 A3 3D 1A 06 F3 0F 7F 44 24 60";
 static O_NGX_INIT: AtomicUsize = AtomicUsize::new(0);
 /// NUL-terminated wide path of our folder, handed to NGX as an extra DLSS search path
 static NGX_PATH: OnceLock<Vec<u16>> = OnceLock::new();
-const SIG_SETUI: &str = "04 C6 2C 00 44 8B 87 D4 00 00 00 48 8D 15 ?? ?? ?? ?? 48 8B 8F E0 00 00 00 E8 ?? ?? ?? ?? 44 8B 87 D4 00 00 00 48 8D 15 ?? ?? ?? ?? 48 8B 8F E0 00 00 00";
 
 pub fn read_cfg(txt: &str) {
     let get = |k: &str| txt.lines().filter_map(|l| l.split_once('=')).find(|(a, _)| a.trim() == k).map(|(_, v)| v.trim().to_string());
@@ -199,20 +188,20 @@ pub(crate) fn file_version(path: &Path) -> Option<(u32, u32, u32, u32)> {
     }
 }
 
-pub fn install(base: usize, size: usize, known: bool) {
+pub fn install(build: patch::Build) {
+    let (base, size, l) = (build.base, build.size, build.layout);
     if !MENU_ENABLED.load(SeqCst) {
         log("DLSS MODEL: dlss_model_menu=0 -> DLSS left untouched");
         return;
     }
-    let loc = |rva: usize, sig: &str, at: usize| patch::locate(base, size, rva, sig, at);
-    let exp = |rva: usize| if known { base + rva } else { 0 };
     // DLSS is loaded from our folder (see ngx_dll_path): the game's own NGX initialisation gets
     // our folder as a DLSS search path. Streamline's NGX initialisation already uses it, so this
     // is a second, explicit route; if the call is not found, nothing changes.
     let (game, ours) = (&dirs().0, &dirs().1);
     let _ = NGX_PATH.set(wide(ours));
-    match loc(0x00fb_d4db, SIG_NGX_INIT, 0x56) {
-        Some(site) => match patch::install(base, size, &Hook { name: "ngx-init", site, expect: exp(0x012d_1e20), hook: h_ngx_init as *const () as usize, orig: &O_NGX_INIT }) {
+    // NGX Init: version -> [rsp+40], &FeatureCommonInfo -> [rsp+38], application id -> ecx
+    match build.locate(&l.ngx_init) {
+        Some(site) => match patch::install(base, size, &Hook { name: "ngx-init", site, expect: build.callee(&l.ngx_init), hook: h_ngx_init as *const () as usize, orig: &O_NGX_INIT }) {
             Ok(()) => log("DLSS MODEL: the game's NGX initialisation will search our folder for DLSS"),
             Err(e) => log(&format!("DLSS MODEL: {e} (DLSS still found through Streamline)")),
         },
@@ -232,25 +221,23 @@ pub fn install(base: usize, size: usize, known: bool) {
     if !ok {
         return;
     }
-    let set_ui = loc(0x0100_4281, SIG_SETUI, 25).and_then(patch::call_target).filter(|t| (base..base + size).contains(t));
+    let set_ui = build.locate(&l.set_ui).and_then(patch::call_target).filter(|t| (base..base + size).contains(t));
     let Some(set_ui) = set_ui else {
         log("DLSS MODEL: NGX SetUI helper not found on this build -> feature off");
         return;
     };
-    if known && set_ui != base + 0x012d_0870 {
-        log(&format!("DLSS MODEL: SetUI helper at {set_ui:#x}, expected {:#x} -> feature off", base + 0x012d_0870));
+    let expected = build.callee(&l.set_ui);
+    if expected != 0 && set_ui != expected {
+        log(&format!("DLSS MODEL: SetUI helper at {set_ui:#x}, expected {expected:#x} -> feature off"));
         return;
     }
     SET_UI.store(set_ui, SeqCst);
-    let create = loc(0x0100_4435, SIG_CREATE, 16);
-    let frame = loc(0x0012_a8e4, SIG_FRAME, 16);
-    let menu = loc(0x00c4_5b2a, SIG_MENU, 16);
-    let inst = |name: &'static str, site: Option<usize>, expect: usize, hook: usize, orig: &'static AtomicUsize| -> bool {
-        let Some(site) = site else {
+    let inst = |name: &'static str, s: &crate::layout::Site, hook: usize, orig: &'static AtomicUsize| -> bool {
+        let Some(site) = build.locate(s) else {
             log(&format!("DLSS MODEL: {name}: code not found on this build"));
             return false;
         };
-        match patch::install(base, size, &Hook { name, site, expect, hook, orig }) {
+        match patch::install(base, size, &Hook { name, site, expect: build.callee(s), hook, orig }) {
             Ok(()) => true,
             Err(e) => {
                 log(&format!("DLSS MODEL: {e}"));
@@ -259,7 +246,7 @@ pub fn install(base: usize, size: usize, known: bool) {
         }
     };
     // create first: without it nothing else may run
-    if !inst("dlss-create", create, exp(0x012d_1930), h_create as *const () as usize, &O_CREATE) {
+    if !inst("dlss-create", &l.create, h_create as *const () as usize, &O_CREATE) {
         return;
     }
     // Instant switching re-creates DLSS mid-session. The game releases the old feature right
@@ -268,11 +255,11 @@ pub fn install(base: usize, size: usize, known: bool) {
     // own DLSS plugin does) and done at a later evaluate on the same thread; without both of
     // those hooks there is no instant switch (the model then applies at the next re-create the
     // game does by itself, e.g. a resolution change, or the next start).
-    let release_ok = inst("dlss-release", loc(0x0100_42ed, SIG_RELEASE, 16), exp(0x012d_2170), h_release as *const () as usize, &O_RELEASE);
-    let eval_ok = release_ok && inst("dlss-evaluate", loc(0x0100_48cf, SIG_EVAL, 16), exp(0x00fa_97c0), h_eval as *const () as usize, &O_EVAL);
-    let frame_ok = eval_ok && inst("dlss-frame", frame, exp(0x0011_8d40), h_frame as *const () as usize, &O_FRAME);
+    let release_ok = inst("dlss-release", &l.release, h_release as *const () as usize, &O_RELEASE);
+    let eval_ok = release_ok && inst("dlss-evaluate", &l.eval, h_eval as *const () as usize, &O_EVAL);
+    let frame_ok = eval_ok && inst("dlss-frame", &l.frame, h_frame as *const () as usize, &O_FRAME);
     READY.store(true, SeqCst);
-    let menu_ok = inst("menu-dlss-quality", menu, exp(0x00ad_ab40), h_menu as *const () as usize, &O_MENU);
+    let menu_ok = inst("menu-dlss-quality", &l.menu, h_menu as *const () as usize, &O_MENU);
     MENU_ROW.store(menu_ok, SeqCst);
     log(&format!(
         "DLSS MODEL: ready (create hook, deferred release={release_ok}, instant switch={frame_ok}, menu row={menu_ok}), chosen model {}",

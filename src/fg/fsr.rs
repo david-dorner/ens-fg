@@ -243,11 +243,30 @@ fn rec(line: impl FnOnce() -> String) {
         }));
     }
 }
+/// The real swap-chain that holds the window right now: FidelityFX's next real create takes the
+/// window over from it (as oldSwapchain). 0 = none.
+static HAND_OVER: AtomicU64 = AtomicU64::new(0);
+pub fn hand_over(swapchain: u64) {
+    HAND_OVER.store(swapchain, SeqCst);
+}
+
 unsafe extern "system" fn x_create_sc(dev: usize, ci: *const c_void, al: *const c_void, out: *mut u64) -> i32 {
     type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
-    // SAFETY: the real System32 function (stored before this wrapper was installed), same args.
-    let r = unsafe { std::mem::transmute::<usize, F>(R_CREATE_SC.load(SeqCst))(dev, ci, al, out) };
-    super::realsc::note_export_create(dev, ci, out, r);
+    // VkSwapchainCreateInfoKHR is 0x68 bytes: sType @0, oldSwapchain @0x60
+    let mut copy = [0u64; 13];
+    let mut used = ci;
+    if HAND_OVER.load(SeqCst) != 0 {
+        // SAFETY: copy is 0x68 bytes; safe_read validates the source range.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(copy.as_mut_ptr() as *mut u8, 0x68) };
+        if safe_read(ci as usize, bytes) && copy[0] as u32 == 1000001000 && copy[12] == 0 {
+            copy[12] = HAND_OVER.swap(0, SeqCst);
+            used = copy.as_ptr() as *const c_void;
+        }
+    }
+    // SAFETY: the real System32 function (stored before this wrapper was installed); `used` is
+    // the caller's struct or our full copy of it, which outlives the call.
+    let r = unsafe { std::mem::transmute::<usize, F>(R_CREATE_SC.load(SeqCst))(dev, used, al, out) };
+    super::realsc::note_export_create(dev, used, out, r);
     if recording() {
         let mut h = 0u64;
         let _ = safe_read(out as usize, bytemuck_u64(&mut h));
@@ -720,6 +739,17 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     let gq = GAME_QUEUE.load(SeqCst);
     let gfam = game_queue_family()?;
     let pd = PHYS_DEV.load(SeqCst);
+    // FidelityFX refuses VkSwapchainLatencyCreateInfoNV (the game's own Reflex): left out. The
+    // game's Reflex calls never reach its swap-chain (reflex.rs); the mod runs Reflex then.
+    let mut ci = *ci;
+    for _ in 0..8 {
+        let mut b = [0u8; 16];
+        let p = ci[1] as usize;
+        if p == 0 || !safe_read(p, &mut b) || u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()) != 1_000_505_007 {
+            break;
+        }
+        ci[1] = u64::from_le_bytes(b[8..16].try_into().unwrap_or_default());
+    }
     // SAFETY: ci is 0x68 bytes of plain data.
     let cib = unsafe { std::slice::from_raw_parts(ci.as_ptr() as *const u8, 0x68) };
     let u = |o: usize| u32::from_le_bytes(cib[o..o + 4].try_into().unwrap_or_default());
@@ -737,7 +767,7 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
         dev,
         swapchain: &mut sc,
         alloc: 0,
-        ci: *ci,
+        ci,
         game: QueueInfo { queue: gq, family: gfam, submit: 0 },
         async_compute: QueueInfo::default(),
         present: QueueInfo { queue: PRESENT_Q.load(SeqCst), family: PRESENT_FAM.load(SeqCst), submit: 0 },

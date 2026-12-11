@@ -2,14 +2,15 @@
 //!
 //! Only the rel32 of an existing `E8 rel32` CALL is replaced, with one LOCK'ed XCHG, and only
 //! when the 4 bytes lie inside one cache line, so every thread sees either the complete old or
-//! the complete new target. Function prologues are never touched. On the build the mod was
-//! researched on (TimeDateStamp + SizeOfImage) the known addresses are used; on any other build
-//! every site is found by a byte signature that must match exactly once in .text, and must
-//! still be an E8 call, otherwise that one feature stays off.
+//! the complete new target. Function prologues are never touched. On a build the mod was
+//! researched on (TimeDateStamp + SizeOfImage, see layout.rs) the known addresses are used; on
+//! any other build every site is found by a byte signature that must match exactly once in
+//! .text, and must still be an E8 call, otherwise that one feature stays off.
 //!
 //! If the call already points outside the exe (another mod hooked it first), we chain: our hook
 //! calls whatever the site called before us.
 use super::*;
+use crate::layout::{Layout, Site, LAYOUTS};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
 #[link(name = "kernel32")]
@@ -21,9 +22,6 @@ extern "system" {
 }
 const MEM_COMMIT_RESERVE: u32 = 0x3000;
 const PAGE_EXECUTE_READ: u32 = 0x20;
-
-pub const EXPECT_TIMESTAMP: u32 = 0x6ad2_0259;
-pub const EXPECT_SIZE_OF_IMAGE: u32 = 0x02a1_a000;
 
 pub fn image() -> Option<(usize, usize)> {
     // SAFETY: null => handle of the process executable.
@@ -39,11 +37,43 @@ pub fn image() -> Option<(usize, usize)> {
     Some((base, rd(base + lfanew + 0x50)? as usize))
 }
 
-/// true for the exact game build this mod was researched on (fast path: known addresses).
-pub fn is_known_build(base: usize, size: usize) -> bool {
-    let Some(lfanew) = safe_read_u64(base + 0x3c).map(|v| v as u32 as usize) else { return false };
-    let ts = safe_read_u64(base + lfanew + 8).map(|v| v as u32).unwrap_or(0);
-    ts == EXPECT_TIMESTAMP && size as u32 == EXPECT_SIZE_OF_IMAGE
+/// The running game: which layout applies, and whether it is exactly that build.
+#[derive(Clone, Copy)]
+pub struct Build {
+    pub base: usize,
+    pub size: usize,
+    pub layout: &'static Layout,
+    pub exact: bool,
+}
+
+/// Exact build by PE header; otherwise the layout whose camera + upscaler-input signatures are
+/// found (newest first), and the newest one if neither matches (then those features stay off).
+pub fn detect(base: usize, size: usize) -> Build {
+    let ts = safe_read_u64(base + 0x3c)
+        .map(|v| v as u32 as usize)
+        .and_then(|lfanew| safe_read_u64(base + lfanew + 8))
+        .map(|v| v as u32)
+        .unwrap_or(0);
+    if let Some(layout) = LAYOUTS.iter().find(|l| l.timestamp == ts && l.size_of_image == size as u32) {
+        return Build { base, size, layout, exact: true };
+    }
+    let found = |s: &Site| find_unique(base, &sig(s.sig)).is_some();
+    let layout = LAYOUTS.iter().find(|l| found(&l.cam) && found(&l.ups)).unwrap_or(&LAYOUTS[0]);
+    Build { base, size, layout, exact: false }
+}
+
+impl Build {
+    /// Address of a site: the known RVA on the exact build, otherwise by signature.
+    pub fn locate(&self, s: &Site) -> Option<usize> {
+        if self.exact {
+            return Some(self.base + s.rva);
+        }
+        find_unique(self.base, &sig(s.sig)).map(|a| a + s.at)
+    }
+    /// Expected callee of a call site (0 = accept any, on other builds).
+    pub fn callee(&self, s: &Site) -> usize {
+        if self.exact && s.callee != 0 { self.base + s.callee } else { 0 }
+    }
 }
 
 /// The exe's .text section as (start address, length), read from the mapped PE headers.
@@ -172,18 +202,18 @@ pub fn selftest() -> bool {
     let ambiguous = find_in(&t, &s).is_none();
     let none = find_in(&[0u8; 64], &s).is_none();
     let parsed = s.bytes.len() == 11 && s.mask.iter().filter(|m| !**m).count() == 4;
-    log(&format!("SELFTEST signatures: unique={one} ambiguous-rejected={ambiguous} absent={none} parse={parsed}"));
-    one && ambiguous && none && parsed
-}
-
-/// Resolves an address: the known RVA on the researched build, otherwise the signature
-/// (`at` = offset of the instruction inside the signature).
-pub fn locate(base: usize, size: usize, known_rva: usize, sig_text: &str, at: usize) -> Option<usize> {
-    if is_known_build(base, size) {
-        return Some(base + known_rva);
-    }
-    let s = sig(sig_text);
-    find_unique(base, &s).map(|a| a + at)
+    let tables = LAYOUTS.iter().all(|l| {
+        [&l.cam, &l.ups, &l.aa, &l.vsync, &l.root, &l.ngx_init, &l.set_ui, &l.create, &l.frame, &l.menu, &l.release, &l.eval]
+            .iter()
+            .all(|s| {
+                let p = sig(s.sig);
+                // where the signature covers its instruction, that is a fixed byte (E8 for a call);
+                // `at` may also point past the signature
+                p.bytes.len() >= 16 && (s.at >= p.bytes.len() || (p.mask[s.at] && (s.callee == 0 || p.bytes[s.at] == 0xE8)))
+            })
+    }) && LAYOUTS[0].timestamp != LAYOUTS[1].timestamp;
+    log(&format!("SELFTEST signatures: unique={one} ambiguous-rejected={ambiguous} absent={none} parse={parsed} layouts={tables}"));
+    one && ambiguous && none && parsed && tables
 }
 
 /// Target of the RIP-relative operand of the instruction at `insn` (disp32 at insn+disp_off,

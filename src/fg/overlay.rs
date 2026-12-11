@@ -336,9 +336,13 @@ struct Blend {
     pipe: gpu::Pipe,
     buf: u64,
     next: u64,
-    /// our storage view of the game's UI image: (image, view)
-    view: (u64, u64),
+    /// our storage views of the game's UI images: (image, view), least recently used first.
+    /// The game rotates between several UI images, so each one keeps its view while it lives.
+    views: Vec<(u64, u64)>,
 }
+/// Cache limit, well above the number of frames in flight: the view dropped to make room has
+/// not been used for that many frames.
+const UI_VIEWS: usize = 8;
 static BLEND: Mutex<Option<Blend>> = Mutex::new(None);
 static BLEND_SPV: &[u8] = include_bytes!("../../shaders/overlay_blend.spv");
 
@@ -346,12 +350,28 @@ static BLEND_SPV: &[u8] = include_bytes!("../../shaders/overlay_blend.spv");
 pub fn on_destroy_image(image: u64) {
     let Ok(mut g) = BLEND.lock() else { return };
     let Some(b) = g.as_mut() else { return };
-    if b.view.0 == image && b.view.1 != 0 {
+    if let Some(i) = b.views.iter().position(|e| e.0 == image) {
+        let (_, view) = b.views.remove(i);
         if let Some(v) = Vk::get() {
-            vk!(v.destroy_view, fn(usize, u64, usize), v.dev, b.view.1, 0);
+            vk!(v.destroy_view, fn(usize, u64, usize), v.dev, view, 0);
         }
-        b.view = (0, 0);
     }
+}
+
+/// The cached storage view of `image`, created on first use.
+fn ui_view(v: &Vk, b: &mut Blend, image: u64) -> Option<u64> {
+    if let Some(i) = b.views.iter().position(|e| e.0 == image) {
+        let e = b.views.remove(i);
+        b.views.push(e);
+        return Some(e.1);
+    }
+    let view = gpu::make_view(v, image, 37).filter(|&view| view != 0)?;
+    if b.views.len() >= UI_VIEWS {
+        let (_, old) = b.views.remove(0);
+        vk!(v.destroy_view, fn(usize, u64, usize), v.dev, old, 0);
+    }
+    b.views.push((image, view));
+    Some(view)
 }
 
 fn blend(cmd: usize, ui_img: u64, layout: u32, screen_w: u32, screen_h: u32, rs: &Restore) -> bool {
@@ -374,7 +394,7 @@ fn blend(cmd: usize, ui_img: u64, layout: u32, screen_w: u32, screen_h: u32, rs:
         let made = (|| {
             let pipe = gpu::compute_pipeline(v, "overlay blend", BLEND_SPV, &[gpu::DT_STORAGE_IMAGE, gpu::DT_STORAGE_BUFFER], 20, 12)?;
             let buf = gpu::make_buffer(v, SLOT * SLOTS, 0x02 | 0x20)?; // TRANSFER_DST | STORAGE_BUFFER
-            Some(Blend { pipe, buf, next: 0, view: (0, 0) })
+            Some(Blend { pipe, buf, next: 0, views: Vec::new() })
         })();
         match made {
             Some(b) => *g = Some(b),
@@ -385,25 +405,15 @@ fn blend(cmd: usize, ui_img: u64, layout: u32, screen_w: u32, screen_h: u32, rs:
         }
     }
     let Some(b) = g.as_mut() else { return false };
-    if b.view.0 != ui_img || b.view.1 == 0 {
-        if b.view.1 != 0 {
-            // a different UI image: the old one is still alive (no destroy seen), so is our view;
-            // it may still be in flight -> keep it alive (tiny leak, only on UI image changes)
-            log("OVERLAY: UI image changed");
-        }
-        match gpu::make_view(v, ui_img, 37) {
-            Some(view) if view != 0 => b.view = (ui_img, view),
-            _ => {
-                blend_die("storage view of the UI image could not be created");
-                return false;
-            }
-        }
-    }
+    let Some(view) = ui_view(v, b, ui_img) else {
+        blend_die("storage view of the UI image could not be created");
+        return false;
+    };
     let off = (b.next % SLOTS) * SLOT;
     b.next += 1;
     let set = b.pipe.sets[b.pipe.next % b.pipe.sets.len()];
     b.pipe.next += 1;
-    gpu::write_set(v, set, &[Desc::Image(0, gpu::DT_STORAGE_IMAGE, 0, b.view.1, 1), Desc::Buffer(1, gpu::DT_STORAGE_BUFFER, b.buf, 0, SLOT * SLOTS)]);
+    gpu::write_set(v, set, &[Desc::Image(0, gpu::DT_STORAGE_IMAGE, 0, view, 1),Desc::Buffer(1, gpu::DT_STORAGE_BUFFER, b.buf, 0, SLOT * SLOTS)]);
     // earlier shader reads of this slot are done before we overwrite it
     gpu::barrier(v, cmd, 0, 0, 0, 0, 0, gpu::ST_ALL, gpu::ST_TRANSFER, Some((gpu::A_SHADER_READ, gpu::A_TRANSFER_WRITE)));
     vk!(v.update_buffer, fn(usize, u64, u64, u64, *const u8), cmd, b.buf, off, px.len() as u64, px.as_ptr());

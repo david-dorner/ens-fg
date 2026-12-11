@@ -1,25 +1,25 @@
 //! Hooks inside enshrouded.exe, installed by the proxy itself, so frame generation works with
-//! every anti-aliasing mode. Researched on build 25988036; on other builds every address is
-//! found by signature (see patch.rs) and a feature whose code is not found stays off.
+//! every anti-aliasing mode. Addresses and signatures per game build are in layout.rs; a
+//! feature whose code is not found stays off.
 //!
-//!  * camera build  call 0x1402b2af2 -> FUN_140e7f290(xf, ctrl): camera control object
-//!    (+0x20b8 aspect, +0x20bc near, +0x20c0 far, +0x20c4 fovY) and transform
-//!  * upscaler input call 0x14013afdd -> FUN_140118530(frameBuilder, U, params): runs every
-//!    frame in every anti-aliasing mode (the game's renderer prepares the same inputs for DLSS,
-//!    DLAA, FSR, XeSS, TAA and FXAA) with the frame's depth + motion vector textures, jitter and
-//!    render size
-//!  * settings menu: call 0x140c456cb (Anti-Aliasing list widget) -> our "Frame Generation"
+//!  * camera build: call f(xf, ctrl): camera control object (+0x20b8 aspect, +0x20bc near,
+//!    +0x20c0 far, +0x20c4 fovY) and transform
+//!  * upscaler input: call f(frameBuilder, U, params): runs every frame in every anti-aliasing
+//!    mode (the game's renderer prepares the same inputs for DLSS, DLAA, FSR, XeSS, TAA and
+//!    FXAA) with the frame's depth + motion vector textures, jitter and render size
+//!  * settings menu: the Anti-Aliasing list widget call -> our "Frame Generation"
 //!    (Off / DLSS FG / FSR FG) + "Frame Generation Mode" (DLSS FG multiplier) rows right above
-//!    it; call 0x140c44fad (VSync list widget) -> forced Off + greyed while DLSS frame
-//!    generation is on
+//!    it; the VSync list widget call -> forced Off + greyed while DLSS frame generation is on
 //!
 //! Every hook calls the original first or last and returns its result; our part runs inside
 //! catch_unwind and reads game memory only through safe_read.
 use super::*;
+use crate::layout::Layout;
 use crate::patch::{self, Hook};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
-static BASE: AtomicUsize = AtomicUsize::new(0);
+/// offsets of the running game build (set before any hook is installed)
+static LAYOUT: OnceLock<&'static Layout> = OnceLock::new();
 pub static LAST_XF: AtomicUsize = AtomicUsize::new(0);
 pub static LAST_CTRL: AtomicUsize = AtomicUsize::new(0);
 /// true once the camera + upscaler-input hooks are live (frame generation has inputs)
@@ -38,48 +38,42 @@ static SETTINGS_ROOT: AtomicUsize = AtomicUsize::new(0);
 /// Resolved at install: the game's empty UiStr text (0 = use our own empty string)
 static EMPTY_STR: AtomicUsize = AtomicUsize::new(0);
 
-// Known addresses (build 25988036) and signatures for other builds. Signatures were generated
-// from that build (call rel32 / RIP displacements wildcarded) and verified unique in .text.
-const SIG_CAM: &str = "0F 2A 00 F2 0F 59 05 ?? ?? ?? ?? 66 44 0F 5A C0 E8 ?? ?? ?? ?? 48 8B 44 24 78 48 8B 88 00 26 00 00";
-const SIG_UPS: &str = "00 00 83 BF 80 02 00 00 20 0F 94 85 64 4C 00 00 E8 ?? ?? ?? ?? 4C 8B B5 D0 B6 02 00 49 8B 56 10";
-const SIG_AA: &str = "00 00 F2 0F 11 5C CD 98 49 8D 57 3C 48 8D 4D 80 E8 ?? ?? ?? ?? F6 07 08 0F B6 D8 0F 84 ?? ?? ?? ??";
-const SIG_VSYNC: &str = "CD A0 01 00 00 00 F2 0F 11 5C CD B8 48 8D 4D A0 E8 ?? ?? ?? ?? 0F B6 D8 40 0F B6 D6 40 0A DF 44 39 B5 B0 0C 00 00";
-/// `mov rax, [rip+settings_root]` at +16 (7 bytes, disp at +3)
-const SIG_ROOT: &str = "57 48 8D AC 24 90 FE FF FF 48 81 EC 70 02 00 00 48 8B 05 ?? ?? ?? ?? 45 33 FF 4C 8B E1 48 8B B8 D0 00 00 00";
-/// `lea rax, [rip+empty_str]` at +48 (7 bytes, disp at +3)
-const SIG_EMPTY: &str = "D8 E8 8D 3A 6D 00 48 8B CB E8 ?? ?? ?? ?? 84 C0 74 02 89 33 8B 03 4C 8D 7D 20 48 8B CB 89 45 00 41 0F B6 8E 00 0C 00 00 8B D0 89 85 D8 05 00 00 48 8D 05 ?? ?? ?? ?? 48 89 75 20 49 BC 25 23 22 84 E4 9C F2 CB 48 89 45 28 48 89 75 30 4C 89 65 38 48 89 75 40 48 89 75 48 48 85 C9 74 15 49 8B C6";
-
 pub fn install() {
     let r = catch_unwind(|| {
         let Some((base, size)) = patch::image() else {
             log("GAME HOOKS: exe PE header unreadable -> not installed");
             return;
         };
-        BASE.store(base, SeqCst);
-        let known = patch::is_known_build(base, size);
-        log(&format!("GAME HOOKS: {}", if known { "known game build (25988036): using researched addresses" } else { "other game build: locating code by signature" }));
-        let loc = |rva: usize, sig: &str, at: usize| patch::locate(base, size, rva, sig, at);
-        let exp = |rva: usize| if known { base + rva } else { 0 };
-        if let Some(i) = loc(0x00b8_545b, SIG_ROOT, 16) {
+        let build = patch::detect(base, size);
+        let l = build.layout;
+        let _ = LAYOUT.set(l);
+        log(&if build.exact {
+            format!("GAME HOOKS: known game build ({}): using researched addresses", l.name)
+        } else {
+            format!("GAME HOOKS: other game build: locating code by signature (layout of build {})", l.name)
+        });
+        // `mov rax, [rip+x]` / `lea rax, [rip+x]`: 7 bytes, disp at +3
+        if let Some(i) = build.locate(&l.root) {
             SETTINGS_ROOT.store(patch::rip_target(i, 3, 7).unwrap_or(0), SeqCst);
         }
-        if let Some(i) = loc(0x00ac_995d, SIG_EMPTY, 48) {
+        if let Some(i) = build.locate(&l.empty) {
             EMPTY_STR.store(patch::rip_target(i, 3, 7).unwrap_or(0), SeqCst);
         }
+        let site = |s: &crate::layout::Site| (build.locate(s), build.callee(s));
         let sites = [
-            ("camera-build", loc(0x002b_2af2, SIG_CAM, 16), exp(0x00e7_f290), h_cam as *const () as usize, &O_CAM),
-            ("upscaler-inputs", loc(0x0013_afdd, SIG_UPS, 16), exp(0x0011_8530), h_upscale as *const () as usize, &O_UPS),
-            ("menu-antialiasing", loc(0x00c4_56cb, SIG_AA, 16), exp(0x00ad_7d00), h_aa as *const () as usize, &O_AA),
-            ("menu-vsync", loc(0x00c4_4fad, SIG_VSYNC, 16), exp(0x00ac_fb60), h_vsync as *const () as usize, &O_VSYNC),
+            ("camera-build", site(&l.cam), h_cam as *const () as usize, &O_CAM),
+            ("upscaler-inputs", site(&l.ups), h_upscale as *const () as usize, &O_UPS),
+            ("menu-antialiasing", site(&l.aa), h_aa as *const () as usize, &O_AA),
+            ("menu-vsync", site(&l.vsync), h_vsync as *const () as usize, &O_VSYNC),
         ];
         // the generic list widget is whatever the VSync row calls (before we hook it)
-        if let Some(site) = sites[3].1 {
+        if let Some(site) = sites[3].1 .0 {
             if let Some(t) = patch::call_target(site).filter(|t| (base..base + size).contains(t)) {
                 LIST_WIDGET.store(t, SeqCst);
             }
         }
         let mut ok = [false; 4];
-        for (i, (name, site, expect, hook, orig)) in sites.into_iter().enumerate() {
+        for (i, (name, (site, expect), hook, orig)) in sites.into_iter().enumerate() {
             let Some(site) = site else {
                 log(&format!("GAME HOOKS: {name}: code not found on this build -> feature off"));
                 continue;
@@ -96,7 +90,7 @@ pub fn install() {
             "GAME HOOKS: camera={} inputs={} menu={} vsync-lock={} (settings root {:#x}, list widget {:#x}, empty text {:#x})",
             ok[0], ok[1], menu_ok, ok[3], SETTINGS_ROOT.load(SeqCst), LIST_WIDGET.load(SeqCst), EMPTY_STR.load(SeqCst)
         ));
-        crate::dlss::install(base, size, known);
+        crate::dlss::install(build);
     });
     if r.is_err() {
         log("GAME HOOKS: panic during install (caught)");
@@ -162,13 +156,14 @@ fn capture(u: usize, params: usize) {
     let renderer = u.wrapping_sub(0xf38);
     let mut pv = [0u8; 1];
     let reset = safe_read(renderer + 0x1110, &mut pv) && pv[0] == 0;
-    // Camera of exactly this frame: the frame function FUN_140129ec0 keeps `view` in rdi (= its
-    // r8 argument, home slot [rbp+0x2b6c0]; verified: prologue `mov rdi, r8`, and right before
-    // the call `movss xmm0,[rdi+0x78]` -> params+0x98). callerRbp = params - 0x4bc0. Accept a
-    // candidate only if its +0x78 equals params+0x98 (the value just copied from it).
-    let rbp = params.wrapping_sub(0x4bc0);
+    // Camera of exactly this frame: the frame function keeps `view` in a home slot of its own
+    // stack frame (right before the call it copies view+0x78 -> params+0x98). Accept a candidate
+    // only if its +0x78 equals params+0x98 (the value just copied from it).
+    let Some(l) = LAYOUT.get() else { return };
+    let rbp = params.wrapping_sub(l.ups_params_off);
     let fov_copy = u32_at(0x98);
-    let view = [0x2b6c0usize, 0x2b6c8]
+    let view = l
+        .view_slots
         .iter()
         .filter_map(|o| safe_read_u64(rbp.wrapping_add(*o)).map(|v| v as usize))
         .find(|&v| {
@@ -335,10 +330,10 @@ unsafe extern "system" fn h_vsync(list: usize, value: *mut u32) -> usize {
     let action = catch_unwind(|| fg::vsync_action(read_u32(value as usize))).unwrap_or(fg::VsyncAction::PassThrough);
     match action {
         fg::VsyncAction::PassThrough => {}
-        fg::VsyncAction::Restore => {
-            // frame generation went back to Off: give the user their VSync back once
-            // SAFETY: value points at the caller's local u32 (rbp+0xcb0).
-            unsafe { value.write(1) };
+        fg::VsyncAction::Restore(before) => {
+            // frame generation went back to Off: give the user their VSync setting back once
+            // SAFETY: value points at the caller's local u32.
+            unsafe { value.write(before) };
             let _ = unsafe { std::mem::transmute::<usize, F>(orig)(list, value) };
             return 1;
         }
@@ -364,8 +359,9 @@ fn read_u32(a: usize) -> u32 {
     if safe_read(a, &mut b) { u32::from_le_bytes(b) } else { 0 }
 }
 
-/// The game's live VSync setting (options manager + 0x33705), None if unreadable.
+/// The game's live VSync setting (options manager + layout offset), None if unreadable.
 pub fn game_vsync() -> Option<bool> {
+    let l = LAYOUT.get()?;
     let root = SETTINGS_ROOT.load(Relaxed);
     if root == 0 {
         return None;
@@ -373,5 +369,5 @@ pub fn game_vsync() -> Option<bool> {
     let root = safe_read_u64(root)? as usize;
     let opt = safe_read_u64(root.checked_add(0xd0)?)? as usize;
     let mut b = [0u8; 1];
-    (opt != 0 && safe_read(opt + 0x33705, &mut b)).then(|| b[0] != 0)
+    (opt != 0 && safe_read(opt + l.vsync_off, &mut b)).then(|| b[0] != 0)
 }

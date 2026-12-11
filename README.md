@@ -36,9 +36,10 @@ To uninstall, delete `Mods\EnshroudedFrameGen` and `vulkan-1.dll`.
 | FSR FG 2x | a graphics card with a Vulkan driver (AMD / Intel untested) |
 | DLSS Model | any GeForce RTX card with DLSS or DLAA selected in the game |
 
-Developed and tested on a GeForce RTX 5080 with Enshrouded build 25988036. If something the
-mod needs fails to start, it turns itself off and the game runs as without it. On other game
-builds, any hook whose code signature is no longer found disables only its own feature.
+Developed and tested on a GeForce RTX 5080. Supports Enshrouded Steam builds 27234833 and
+25988036. If something the mod needs fails to start, it turns itself off and the game runs as
+without it. On other game builds, any hook whose code signature is no longer found disables
+only its own feature.
 
 ## How it works
 
@@ -71,10 +72,13 @@ the game keeps running.
 | `src/fg/fsr.rs` | FSR FG: FidelityFX loader, extra queues at device creation, FidelityFX swap chain + frame generation context, per-frame dispatch |
 | `src/fg/gpu.rs` | small Vulkan helper layer (images, pipelines, descriptors, command ring) |
 | `src/fg/hud.rs` | HDR: HUD-less colour + UI inputs by replaying the game's composite pass |
+| `src/fg/realsc.rs` | book-keeping of the real swap-chains Streamline and FidelityFX create |
+| `src/fg/reflex.rs` | hands NVIDIA Reflex between the game and Streamline |
 | `src/fg/overlay.rs` | FPS overlay |
 | `src/game.rs` | exe hooks: camera, upscaler inputs, Frame Generation menu rows, VSync lock |
 | `src/dlss.rs` | DLSS Model row, NGX preset hints, instant re-create, NGX search path for the mod folder |
-| `src/patch.rs` | call-site redirection, known-build addresses and byte signatures for other builds |
+| `src/patch.rs` | call-site redirection, game build detection, signature search |
+| `src/layout.rs` | per game build: code addresses, byte signatures and offsets |
 | `shaders/` | `mv_convert.comp`, `overlay_blend.comp` and their compiled `.spv` (embedded at build time) |
 | `third_party/` | `SHA256SUMS`, NVIDIA/AMD license texts, source list; the DLLs themselves are downloaded, not committed |
 | `release/README.txt` | user guide shipped in the zip |
