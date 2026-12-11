@@ -30,6 +30,7 @@ static O_CAM: AtomicUsize = AtomicUsize::new(0);
 static O_UPS: AtomicUsize = AtomicUsize::new(0);
 static O_AA: AtomicUsize = AtomicUsize::new(0);
 static O_VSYNC: AtomicUsize = AtomicUsize::new(0);
+static O_REFLEX: AtomicUsize = AtomicUsize::new(0);
 
 /// Resolved at install: generic u32 list widget bool(UiList*, u32*) (= the VSync call's callee)
 static LIST_WIDGET: AtomicUsize = AtomicUsize::new(0);
@@ -60,19 +61,22 @@ pub fn install() {
             EMPTY_STR.store(patch::rip_target(i, 3, 7).unwrap_or(0), SeqCst);
         }
         let site = |s: &crate::layout::Site| (build.locate(s), build.callee(s));
-        let sites = [
+        let mut sites = vec![
             ("camera-build", site(&l.cam), h_cam as *const () as usize, &O_CAM),
             ("upscaler-inputs", site(&l.ups), h_upscale as *const () as usize, &O_UPS),
             ("menu-antialiasing", site(&l.aa), h_aa as *const () as usize, &O_AA),
             ("menu-vsync", site(&l.vsync), h_vsync as *const () as usize, &O_VSYNC),
         ];
+        if let Some(s) = &l.reflex {
+            sites.push(("menu-reflex", site(s), h_reflex as *const () as usize, &O_REFLEX));
+        }
         // the generic list widget is whatever the VSync row calls (before we hook it)
         if let Some(site) = sites[3].1 .0 {
             if let Some(t) = patch::call_target(site).filter(|t| (base..base + size).contains(t)) {
                 LIST_WIDGET.store(t, SeqCst);
             }
         }
-        let mut ok = [false; 4];
+        let mut ok = [false; 5];
         for (i, (name, (site, expect), hook, orig)) in sites.into_iter().enumerate() {
             let Some(site) = site else {
                 log(&format!("GAME HOOKS: {name}: code not found on this build -> feature off"));
@@ -87,8 +91,8 @@ pub fn install() {
         STANDALONE.store(ok[0] && ok[1], SeqCst);
         MENU_OK.store(menu_ok, SeqCst);
         log(&format!(
-            "GAME HOOKS: camera={} inputs={} menu={} vsync-lock={} (settings root {:#x}, list widget {:#x}, empty text {:#x})",
-            ok[0], ok[1], menu_ok, ok[3], SETTINGS_ROOT.load(SeqCst), LIST_WIDGET.load(SeqCst), EMPTY_STR.load(SeqCst)
+            "GAME HOOKS: camera={} inputs={} menu={} vsync-lock={} reflex-row={} (settings root {:#x}, list widget {:#x}, empty text {:#x})",
+            ok[0], ok[1], menu_ok, ok[3], ok[4], SETTINGS_ROOT.load(SeqCst), LIST_WIDGET.load(SeqCst), EMPTY_STR.load(SeqCst)
         ));
         crate::dlss::install(build);
     });
@@ -352,6 +356,50 @@ unsafe extern "system" fn h_vsync(list: usize, value: *mut u32) -> usize {
     }
     // SAFETY: original widget, original arguments.
     unsafe { std::mem::transmute::<usize, F>(orig)(list, value) }
+}
+
+/// The NVIDIA Reflex row; `value` points into the game's settings. While frame generation is on
+/// the mod runs Reflex whatever the setting says, so only On and On + Boost are offered.
+unsafe extern "system" fn h_reflex(list: usize, value: *mut u32) -> usize {
+    type F = unsafe extern "system" fn(usize, *mut u32) -> usize;
+    let cur = read_u32(value as usize);
+    let row = catch_unwind(|| fg::reflex_row(cur)).unwrap_or(fg::ReflexRow::PassThrough);
+    // a value we change must be reported, so the game applies it
+    let changed = match row {
+        fg::ReflexRow::PassThrough => false,
+        fg::ReflexRow::RestoreOff => {
+            // SAFETY: value points at the game's u32 Reflex setting.
+            unsafe { value.write(0) };
+            true
+        }
+        fg::ReflexRow::NoOff => {
+            let _ = catch_unwind(|| drop_off_entry(list));
+            if cur == 0 {
+                // SAFETY: as above.
+                unsafe { value.write(1) };
+            }
+            cur == 0
+        }
+    };
+    // SAFETY: original widget, original arguments.
+    let r = unsafe { std::mem::transmute::<usize, F>(O_REFLEX.load(Acquire))(list, value) };
+    if changed { 1 } else { r }
+}
+
+/// Removes a list's first entry if it is value 0 ("Off"). Entries are 0x30 bytes from offset 0,
+/// their count is the byte at +0xc00.
+fn drop_off_entry(list: usize) {
+    let mut count = [0u8; 1];
+    if !safe_read(list + 0xc00, &mut count) || !(2..=64).contains(&count[0]) || read_u32(list) != 0 {
+        return;
+    }
+    let n = count[0] as usize;
+    // SAFETY: the caller's UiList (rebuilt every UI frame, readable as checked above); n <= 64
+    // keeps the moved entries inside its first 0xc00 bytes.
+    unsafe {
+        std::ptr::copy((list + 0x30) as *const u8, list as *mut u8, (n - 1) * 0x30);
+        *((list + 0xc00) as *mut u8) = (n - 1) as u8;
+    }
 }
 
 fn read_u32(a: usize) -> u32 {

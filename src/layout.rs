@@ -34,6 +34,8 @@ pub struct Layout {
     pub aa: Site,
     /// settings menu: the VSync list widget call (its callee is the generic u32 list widget)
     pub vsync: Site,
+    /// settings menu: the NVIDIA Reflex list widget call (None = this build has no such row)
+    pub reflex: Option<Site>,
     /// `mov rax, [rip+settings_root]`
     pub root: Site,
     /// `lea rax, [rip+empty_string]` (optional: the mod has its own empty string)
@@ -69,6 +71,7 @@ static BUILD_27234833: Layout = Layout {
     ups: Site { rva: 0x0013_eef9, callee: 0x0011_bf60, at: 22, sig: "F3 0F 11 8D 2C 49 00 00 83 BF 80 02 00 00 20 0F 94 85 34 49 00 00 E8 ?? ?? ?? ?? 4C 8B B5 F0 B6 02 00 49 8B 56 10 48 85 D2" },
     aa: Site { rva: 0x00c6_711e, callee: 0x00ae_ce90, at: 18, sig: "48 BB 25 23 22 84 E4 9C F2 CB 49 8D 57 40 48 8D 4D 80 E8 ?? ?? ?? ?? F6 07 08 88 85 60 0C 00 00 0F 84 ?? ?? ?? ??" },
     vsync: Site { rva: 0x00c6_63a3, callee: 0x00af_c8d0, at: 15, sig: "0F 11 78 08 C7 00 02 00 00 00 F2 0F 11 70 18 E8 ?? ?? ?? ?? 8B 8D D8 0C 00 00 0A D8 85 C9" },
+    reflex: Some(Site { rva: 0x00c6_655e, callee: 0x00ae_bb50, at: 23, sig: "49 8D 56 30 48 8D 4D B0 0F 11 78 08 C7 00 02 00 00 00 F2 0F 11 70 18 E8 ?? ?? ?? ?? 0A D8 41 38" }),
     root: Site { rva: 0x00ba_0cec, callee: 0, at: 17, sig: "41 56 48 8D AC 24 90 FE FF FF 48 81 EC 70 02 00 00 48 8B 05 ?? ?? ?? ?? 45 33 ED 4C 8B E1 48 8B B8 D0 00 00 00" },
     empty: Site { rva: 0x00ad_f9fd, callee: 0, at: 0, sig: "" },
     ngx_init: Site { rva: 0x00ff_da89, callee: 0x0132_0d40, at: 17, sig: "48 89 44 24 28 48 8B 87 98 07 00 00 48 89 44 24 20 E8 ?? ?? ?? ?? 89 45 88 8B C8 3B C6" },
@@ -92,6 +95,7 @@ static BUILD_25988036: Layout = Layout {
     ups: Site { rva: 0x0013_afdd, callee: 0x0011_8530, at: 16, sig: "00 00 83 BF 80 02 00 00 20 0F 94 85 64 4C 00 00 E8 ?? ?? ?? ?? 4C 8B B5 D0 B6 02 00 49 8B 56 10" },
     aa: Site { rva: 0x00c4_56cb, callee: 0x00ad_7d00, at: 16, sig: "00 00 F2 0F 11 5C CD 98 49 8D 57 3C 48 8D 4D 80 E8 ?? ?? ?? ?? F6 07 08 0F B6 D8 0F 84 ?? ?? ?? ??" },
     vsync: Site { rva: 0x00c4_4fad, callee: 0x00ac_fb60, at: 16, sig: "CD A0 01 00 00 00 F2 0F 11 5C CD B8 48 8D 4D A0 E8 ?? ?? ?? ?? 0F B6 D8 40 0F B6 D6 40 0A DF 44 39 B5 B0 0C 00 00" },
+    reflex: None,
     root: Site { rva: 0x00b8_545b, callee: 0, at: 16, sig: "57 48 8D AC 24 90 FE FF FF 48 81 EC 70 02 00 00 48 8B 05 ?? ?? ?? ?? 45 33 FF 4C 8B E1 48 8B B8 D0 00 00 00" },
     empty: Site { rva: 0x00ac_995d, callee: 0, at: 48, sig: "D8 E8 8D 3A 6D 00 48 8B CB E8 ?? ?? ?? ?? 84 C0 74 02 89 33 8B 03 4C 8D 7D 20 48 8B CB 89 45 00 41 0F B6 8E 00 0C 00 00 8B D0 89 85 D8 05 00 00 48 8D 05 ?? ?? ?? ?? 48 89 75 20 49 BC 25 23 22 84 E4 9C F2 CB 48 89 45 28 48 89 75 30 4C 89 65 38 48 89 75 40 48 89 75 48 48 85 C9 74 15 49 8B C6" },
     ngx_init: Site { rva: 0x00fb_d4db, callee: 0x012d_1e20, at: 0x56, sig: "C7 44 24 40 ?? 00 00 00 0F 57 C0 48 89 44 24 38 B9 A3 3D 1A 06 F3 0F 7F 44 24 60" },

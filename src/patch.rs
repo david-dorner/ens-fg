@@ -204,7 +204,8 @@ pub fn selftest() -> bool {
     let parsed = s.bytes.len() == 11 && s.mask.iter().filter(|m| !**m).count() == 4;
     let tables = LAYOUTS.iter().all(|l| {
         [&l.cam, &l.ups, &l.aa, &l.vsync, &l.root, &l.ngx_init, &l.set_ui, &l.create, &l.frame, &l.menu, &l.release, &l.eval]
-            .iter()
+            .into_iter()
+            .chain(l.reflex.as_ref())
             .all(|s| {
                 let p = sig(s.sig);
                 // where the signature covers its instruction, that is a fixed byte (E8 for a call);

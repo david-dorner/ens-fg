@@ -3,6 +3,13 @@
 Each release on GitHub uses the section of its version below as its release notes
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.1.1] - 2026-12-11
+
+### Changed
+- While frame generation is on, the game's NVIDIA Reflex setting only offers On and On + Boost,
+  because Reflex is always on then. If you had it Off, it goes back to Off when you turn
+  frame generation off.
+
 ## [1.1.0] - 2026-12-11
 
 Support for the December 2026 Enshrouded update (Steam build 27234833). The previous game

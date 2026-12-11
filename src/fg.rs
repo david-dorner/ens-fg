@@ -42,13 +42,15 @@ pub struct FgCfg {
     /// VSync setting before frame generation forced it off, restored when FG goes Off
     /// (0 = was off; newer game builds have more than one "on" value)
     pub vsync_before: u32,
+    /// the game's Reflex setting was Off before frame generation switched it On
+    pub reflex_was_off: bool,
     /// FPS overlay shown at start / its toggle key
     pub overlay: bool,
     pub overlay_hotkey: i32,
 }
 pub static CFG: OnceLock<FgCfg> = OnceLock::new();
 fn cfg() -> &'static FgCfg {
-    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, overlay: false, overlay_hotkey: 0x78 })
+    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, overlay: false, overlay_hotkey: 0x78 })
 }
 pub fn read_fg_cfg(txt: &str) -> FgCfg {
     let get = |k: &str| txt.lines().filter_map(|l| l.split_once('=')).find(|(a, _)| a.trim() == k).map(|(_, v)| v.trim().to_string());
@@ -77,6 +79,7 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
         cam_delay: b("fg_cam_delay", false),
         reflex: b("fg_reflex", true),
         vsync_before: get("fg_vsync_before").and_then(|v| v.parse().ok()).filter(|v| *v <= 2).unwrap_or(0),
+        reflex_was_off: b("fg_reflex_was_off", false),
         overlay: b("overlay", false),
         overlay_hotkey: key("overlay_hotkey", 0x78),
     }
@@ -626,6 +629,37 @@ pub fn vsync_action(cur: u32) -> VsyncAction {
                 VsyncAction::Restore(v)
             }
         }
+    }
+}
+
+pub enum ReflexRow {
+    PassThrough,
+    /// frame generation on: the mod runs Reflex, so "Off" is not offered
+    NoOff,
+    /// frame generation went Off: put the user's "Off" back once
+    RestoreOff,
+}
+static REFLEX_WAS_OFF: OnceLock<AtomicBool> = OnceLock::new();
+/// Decides what the NVIDIA Reflex menu row does this UI frame (`cur` = the game's current value:
+/// 0 Off, 1 On, 2 On + Boost).
+pub fn reflex_row(cur: u32) -> ReflexRow {
+    let was_off = REFLEX_WAS_OFF.get_or_init(|| AtomicBool::new(cfg().reflex_was_off));
+    if enabled() && cfg().reflex && effective_backend() != 0 {
+        if cur == 0 && !was_off.swap(true, SeqCst) {
+            log("FG: Reflex was off -> switched on while frame generation is on (restored when it is Off)");
+            set_ini("fg_reflex_was_off", "1", "# the game's Reflex was off before frame generation switched it on (restored automatically)");
+        }
+        ReflexRow::NoOff
+    } else if was_off.swap(false, SeqCst) {
+        set_ini("fg_reflex_was_off", "0", "");
+        // anything but the plain "On" we set is the user's own later choice and stays
+        if cur != 1 {
+            return ReflexRow::PassThrough;
+        }
+        log("FG: frame generation Off -> Reflex back to Off");
+        ReflexRow::RestoreOff
+    } else {
+        ReflexRow::PassThrough
     }
 }
 

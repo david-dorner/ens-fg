@@ -1,4 +1,4 @@
-EnshroudedFrameGen 1.1.0
+EnshroudedFrameGen 1.1.1
 ========================
 https://github.com/david-dorner/ens-fg
 
@@ -68,9 +68,10 @@ Hotkeys (only while the game window is in front):
 Change them in Mods\EnshroudedFrameGen\ens-fg.ini (fg_hotkey, overlay_hotkey; hex
 virtual-key codes, e.g. 79 = F10).
 
-Latency: while frame generation is on, NVIDIA Reflex is always on; your Boost choice and
-the game's FPS limit still apply. With it off, the game's own Reflex setting counts. On
-game versions without that setting the mod switches Reflex on by itself.
+Latency: while frame generation is on, NVIDIA Reflex is always on, so the game's Reflex
+setting only offers On and On + Boost then; the game's FPS limit still applies. With frame
+generation off, the setting works as usual. On game versions without that setting the mod
+switches Reflex on by itself.
 fg_reflex=0 in ens-fg.ini keeps the mod away from Reflex.
 
 HUD: with HDR on, the HUD stays sharp in generated frames (DLSS FG and FSR FG). With HDR
