@@ -39,7 +39,7 @@ To uninstall, delete `Mods\EnshroudedFrameGen` and `vulkan-1.dll`.
 The unlocker is the switch *DLSS FG Unlocker (Experimental)* in the graphics menu. It is only shown
 on RTX 20 / 30 / 40, is off by default and works without a restart.
 
-Developed and tested on a GeForce RTX 5080. An earlier version of the unlocker integration was tested
+Developed and tested on a GeForce RTX 5080. The unlocker was tested
 on an RTX 3060 Ti at 2x - 6x; RTX 20 and RTX 40 are untested. Supports Enshrouded Steam builds 27234833 and
 25988036. If something the mod needs fails to start, it turns itself off and the game runs as
 without it. On other game builds, any hook whose code signature is no longer found disables
