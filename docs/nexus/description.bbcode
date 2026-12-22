@@ -1,0 +1,101 @@
+[size=5][b]EnshroudedFrameGen[/b][/size]
+[b]Frame Generation (DLSS FG 2x–6x / AMD FSR FG 2x), DLSS preset selection and an FPS overlay, built right into the game's graphics menu.[/b]
+
+[line]
+[size=4][b]Features[/b][/size]
+[list]
+[*][b]Frame Generation[/b] row in Settings > Graphics: [b]Off / DLSS FG / FSR FG[/b]. Only what your graphics card supports is listed.[/*]
+[*][b]DLSS FG[/b] (NVIDIA RTX 40 and newer): 2x, plus 3x / 4x / 5x / 6x on RTX 50, chosen in a "Frame Generation Mode" row.[/*]
+[*][b]FSR FG[/b] (AMD FidelityFX Frame Generation, 2x): runs on GPUs without DLSS FG too.[/*]
+[*][b]DLSS Preset[/b]: Auto / M / L / K / J (NVIDIA's DLSS 4.5 presets), applied instantly without a restart.[/*]
+[*][b]FPS overlay[/b] (F9): "game fps / shown fps".[/*]
+[*]HUD stays sharp in generated frames when HDR is on.[/*]
+[*]NVIDIA Reflex low-latency mode is switched on automatically while frame generation runs.[/*]
+[*]Works with whichever anti-aliasing / upscaler you pick in the game.[/*]
+[*][b]Works with Kiln[/b]: install it through the Kiln launcher, or next to Kiln by hand.[/*]
+[/list]
+[line]
+[size=4][b]Requirements[/b][/size]
+[list]
+[*]Windows 10 / 11.[/*]
+[*][b]DLSS FG:[/b] GeForce RTX 40 series or newer (3x–6x: RTX 50 series), recent NVIDIA driver.[/*]
+[*][b]FSR FG:[/b] a graphics card with a Vulkan driver.[/*]
+[*][b]DLSS Preset:[/b] any GeForce RTX card with DLSS or DLAA selected in the game.[/*]
+[/list][b]Tested on a GeForce RTX 5080.[/b] AMD and Intel cards are [b]untested[/b]. If something the mod needs does not start on your system, it turns itself off and the game runs normally. Reports (with ens-fg.log) are very welcome.
+
+[line]
+[size=4][b]Installation[/b][/size]
+There are two downloads. Pick the one that fits how you install mods:
+[list]
+[*][b]EnshroudedFrameGen-x.y.z.zip[/b]: manual install into the game folder.[/*]
+[*][b]EnshroudedFrameGen-x.y.z-kiln.zip[/b]: for the Kiln launcher.[/*]
+[/list]
+[b]Manual install[/b]
+[list=1]
+[*]Close Enshrouded.[/*]
+[*]Open the game folder, the one that contains [b]enshrouded.exe[/b].
+Steam: right-click Enshrouded > Manage > Browse local files.[/*]
+[*]Extract the [b]whole zip[/b] into that folder. Afterwards it must look like this:
+[code]enshrouded.exe
+vulkan-1.dll                 <- from the zip, next to enshrouded.exe
+Mods\EnshroudedFrameGen\     <- from the zip[/code][/*]
+[*]Start the game and go to [b]Settings > Graphics > Frame Generation[/b].[/*]
+[/list]Vortex and the "Mod Manager Download" button are not supported: install manually as above, or use the Kiln zip.
+
+[b]Install with Kiln[/b]
+[list=1]
+[*]Download the [b]-kiln.zip[/b] (Manual download).[/*]
+[*]Drag it onto the Kiln launcher. Kiln adds it as one mod that you can switch on and off per profile.[/*]
+[*]Start the game through Kiln.[/*]
+[/list]Already installed by hand? That install keeps working with Kiln as it is. Kiln also lists it under the mods it found in the game folder: [b]Add[/b] there takes it into Kiln. From then on Kiln's copy runs, with its own settings, and you can delete vulkan-1.dll and Mods\EnshroudedFrameGen from the game folder.
+Kiln's own "DLSS preset" setting overrides this mod's DLSS Preset row: leave one of the two at its default.
+
+[line]
+[size=4][b]How to use[/b][/size]
+[list]
+[*][b]Frame Generation[/b] (directly above Anti-Aliasing): Off / DLSS FG / FSR FG. Switching takes a moment; the screen may flash once.[/*]
+[*][b]Frame Generation Mode[/b] (only with DLSS FG): 2x – 6x.[/*]
+[*][b]VSync:[/b] DLSS FG on Vulkan does not support VSync, so while DLSS FG is selected VSync is switched off and greyed out. It comes back when you leave DLSS FG. FSR FG keeps your VSync setting.[/*]
+[*][b]DLSS Preset[/b] (below the DLSS quality row, or below Anti-Aliasing with DLAA):
+[list]
+[*][b]Auto[/b] (recommended): RTX 40 and newer: M (L at Ultra Performance). RTX 20 / 30: K.[/*]
+[*][b]M[/b]: 2nd-gen transformer model, costs a little performance.[/*]
+[*][b]L[/b]: 2nd-gen transformer model, made for Ultra Performance.[/*]
+[*][b]K[/b]: 1st-gen transformer model, faster. The best choice on RTX 20 / 30.[/*]
+[*][b]J[/b]: like K, a little less ghosting, a little more flicker.[/*]
+[/list]M and L are much slower on RTX 20 / 30 (no FP8 support).[/*]
+[/list][b]Hotkeys[/b] (configurable in ens-fg.ini):
+[list]
+[*][b]F10[/b]: frame generation on / off[/*]
+[*][b]F9[/b]: FPS overlay on / off[/*]
+[/list]
+[line]
+[size=4][b]Uninstall[/b][/size]
+[list]
+[*]Manual install: delete [b]Mods\EnshroudedFrameGen[/b] and [b]vulkan-1.dll[/b] from the game folder. Nothing else was changed.[/*]
+[*]Kiln: remove the mod in the Kiln launcher.[/*]
+[/list]
+[line]
+[size=4][b]Game updates[/b][/size]
+Made for Enshrouded build 27410447 (Dec 9th 2026). The mod finds the game code it needs by byte signatures, so most game updates do not affect it. If an update does change that code, only the affected feature (for example the menu rows) switches off. The game keeps running, and ens-fg.log says what happened.
+Steam's "Verify integrity of game files" may remove vulkan-1.dll: just extract it again.
+
+[line]
+[size=4][b]Troubleshooting[/b][/size]
+[list]
+[*]Logs: [b]ens-fg.log[/b] (the mod) and [b]sl.log[/b] (NVIDIA Streamline), in Mods\EnshroudedFrameGen, or with Kiln in the mod's folder in Kiln's library. Set verbose=1 in ens-fg.ini for more detail.[/*]
+[*]Frame Generation row missing: check ens-fg.log, e.g. for "CRASH GUARD" or a missing file.[/*]
+[*]Crash guard: if a session ends right after start, the next start runs without the mod once, as a safety measure.[/*]
+[*]enabled=0 in ens-fg.ini turns the whole mod off without uninstalling it.[/*]
+[*]Please attach ens-fg.log when reporting a problem (Bugs tab or GitHub issues).[/*]
+[/list]
+[line]
+[size=4][b]Source code[/b][/size]
+Open source (MIT): [url=https://github.com/david-dorner/ens-fg]github.com/david-dorner/ens-fg[/url]
+Every release zip is built by GitHub Actions straight from that source. The NVIDIA and AMD DLLs are downloaded from the official NVIDIA / AMD GitHub releases and checked against pinned SHA-256 hashes.
+
+[line]
+[size=4][b]Credits / licenses[/b][/size]
+This mod ships unmodified, signed NVIDIA Streamline 2.14.16, NVIDIA DLSS 310.9.16 and AMD FidelityFX SDK 2.4.0 runtime files under their respective licenses (included in the zip, in the licenses folder).
+
+Not affiliated with, sponsored or endorsed by Keen Games, NVIDIA, AMD or the Kiln project. NVIDIA, GeForce RTX, DLSS, Reflex and Streamline are trademarks of NVIDIA Corporation. AMD, FidelityFX and FSR are trademarks of Advanced Micro Devices, Inc.
