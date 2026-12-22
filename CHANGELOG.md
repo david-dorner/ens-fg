@@ -4,13 +4,14 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
-## [1.2.3] - 2026-12-22
+## [1.2.3] - 2026-12-23
 
 ### Added
 - Experimental: "DLSS FG Unlocker" switch in Settings > Graphics, only shown on GeForce RTX 20, 30
   and 40 cards. It is off by default and works at once, without a restart.
   - RTX 20 / 30: DLSS Frame Generation, 2x - 6x.
   - RTX 40: 3x - 6x (2x works without it, as before).
+  - Tested on an RTX 3060 Ti at 2x - 6x. RTX 20 and RTX 40 are not tested yet.
 - It uses MFG-Unlocker 1.8.1 by dashdogy, which is included. There is nothing to install. On RTX 20,
   30 and 40 it is loaded when the game starts, but unlocks nothing until you switch it on.
   `mfg_unlocker=0` in `ens-fg.ini` prevents loading it at all.

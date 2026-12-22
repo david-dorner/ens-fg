@@ -108,4 +108,8 @@ frame. MFG-Unlocker accepts a repeated image only with proof from the DirectX 12
 `Rtx30FlipMetering` setting covers NVAPI only. With the companion loaded, this mod therefore leaves that
 extension out of the list Streamline gets on RTX 20 / 30 (`src/metering.rs`). Other cards are not touched.
 
-Not tested: 3x and higher on RTX 20 / 30 with that change, RTX 40 with the companion, any RTX 20 card.
+With that change, 2x, 3x, 4x, 5x and 6x all passed the runtime check on the same RTX 3060 Ti (driver 621.47):
+Streamline reported the full number of frames each time and MFG-Unlocker refused no batch. It was a short
+session (two minutes).
+
+Not tested: RTX 40 with the companion, any RTX 20 card, long sessions at 3x and higher.

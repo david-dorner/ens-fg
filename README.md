@@ -40,7 +40,7 @@ The unlocker is the switch *DLSS FG Unlocker (Experimental)* in the graphics men
 on RTX 20 / 30 / 40, is off by default and works without a restart.
 
 Developed and tested on a GeForce RTX 5080. An earlier version of the unlocker integration was tested
-on an RTX 3060 Ti at 2x; RTX 20, RTX 40 and higher modes are untested. Supports Enshrouded Steam builds 27234833 and
+on an RTX 3060 Ti at 2x - 6x; RTX 20 and RTX 40 are untested. Supports Enshrouded Steam builds 27234833 and
 25988036. If something the mod needs fails to start, it turns itself off and the game runs as
 without it. On other game builds, any hook whose code signature is no longer found disables
 only its own feature.
