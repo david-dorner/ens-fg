@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "ens_fg"
-version = "1.2.2"
+version = "1.2.3"

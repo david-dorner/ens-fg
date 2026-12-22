@@ -98,6 +98,10 @@ fn name_of(p: u32) -> &'static str {
 /// "40 or newer" = the GPU supports DLSS Frame Generation (Streamline's own check), so a future
 /// generation is recognised without a list of names.
 fn gpu_class() -> u32 {
+    // with MFG-Unlocker Streamline reports DLSS-G support on RTX 20 / 30 as well
+    if matches!(crate::gpu::game_family(), crate::gpu::Family::Turing | crate::gpu::Family::Ampere) {
+        return 1;
+    }
     match crate::fg::CAP_SUPPORTED.load(Relaxed) {
         1 => 2,
         2 => 1,

@@ -1,9 +1,9 @@
-# Builds the release DLL and writes (missing NVIDIA / AMD DLLs are downloaded first by
+# Builds the release DLL and writes (missing NVIDIA / AMD / MFG-Unlocker DLLs are downloaded first by
 # tools\fetch-third-party.ps1):
 #   dist\EnshroudedFrameGen-<version>.zip       manual install, laid out like the game folder:
 #     vulkan-1.dll                              (next to enshrouded.exe)
-#     Mods\EnshroudedFrameGen\                  NVIDIA + AMD DLLs (verified against
-#                                               third_party\SHA256SUMS), licenses\, README.txt,
+#     Mods\EnshroudedFrameGen\                  NVIDIA + AMD DLLs and the verified MFG-Unlocker
+#                                               integration copy, licenses\, README.txt,
 #                                               native.json + a copy of vulkan-1.dll: Kiln's
 #                                               "found in the game folder" list then adds this
 #                                               folder as one native mod
@@ -29,9 +29,15 @@ try {
         if ($line -notmatch '^([0-9a-f]{64})\s+(\S+)$') { continue }
         $want = $Matches[1]; $file = $Matches[2]
         $src = Join-Path $tp $file
+        if ($file -eq "MFGUnlocker.dll") {
+            # The official DLL is the verified download source. Package the reproducible
+            # no-overlay integration copy prepared by tools\fetch-third-party.ps1 instead.
+            $src = Join-Path $tp "MFGUnlocker.integration.dll"
+            $want = "043c03da539ecbbf6c85935272fce50b7c1b46d0d9de51c625dd6350d5299cdc"
+        }
         if (-not (Test-Path $src)) { throw "missing third_party\$file" }
         $got = (Get-FileHash -Algorithm SHA256 $src).Hash.ToLowerInvariant()
-        if ($got -ne $want) { throw "third_party\$file does not match the pinned SHA-256 ($got)" }
+        if ($got -ne $want) { throw "$src does not match the pinned SHA-256 ($got)" }
         Copy-Item $src (Join-Path $mod $file)
     }
     Copy-Item (Join-Path $tp "licenses\*") (Join-Path $mod "licenses")

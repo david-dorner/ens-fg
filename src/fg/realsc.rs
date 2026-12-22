@@ -373,6 +373,7 @@ pub fn wrap_lookup(name: *const c_char, real: usize, instance_path: bool) -> usi
             (b"vkDestroySwapchainKHR", false) => (&RD_DEV, d_dev as *const () as usize),
             (b"vkCreateSwapchainKHR", true) => (&RC_INST, c_inst as *const () as usize),
             (b"vkDestroySwapchainKHR", true) => (&RD_INST, d_inst as *const () as usize),
+            (b"vkEnumerateDeviceExtensionProperties", true) => return crate::metering::wrap(real),
             _ => return real,
         };
         // first lookup stores the real function; a later lookup that returns a different one

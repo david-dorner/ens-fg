@@ -56,6 +56,9 @@ pub fn flipped() -> bool {
 pub fn note_instance(i: usize) {
     INSTANCE.store(i, SeqCst);
 }
+pub fn instance() -> usize {
+    INSTANCE.load(SeqCst)
+}
 
 /// First bytes of our two asm entry points (lib.rs): `mov r8, [rsp]`.
 const ENTRY: [u8; 4] = [0x4c, 0x8b, 0x04, 0x24];
@@ -144,6 +147,7 @@ pub(crate) fn is_helper(ret: usize) -> bool {
         || file.starts_with("nvngx")
         || file.starts_with("amd_fidelityfx")
         || file == "nvlowlatencyvk.dll"
+        || file == "mfgunlocker.dll"
         || full.contains("\\windows\\")
         || full.contains("driverstore")
 }

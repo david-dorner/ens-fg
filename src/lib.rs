@@ -43,7 +43,10 @@ mod dlss;
 mod exports;
 mod fg;
 mod game;
+mod gpu;
 mod layout;
+mod metering;
+mod mfg;
 mod patch;
 
 type HMODULE = *mut c_void;
@@ -260,15 +263,17 @@ fn sys() -> Option<&'static Sys> {
 struct Cfg {
     enabled: bool,
     dlssg: bool,
+    mfg_unlocker: bool,
+    dlss_fg_unlocker: bool,
     verbose: bool,
     ignore_crash_guard: bool,
 }
 
 /// Every setting with its comment; missing ones are appended to the ini (new installs get all).
-const INI_KEYS: [(&str, &str, &str); 16] = [
+const INI_KEYS: [(&str, &str, &str); 18] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
-    ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX 40 and newer), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)"),
+    ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)"),
     ("fg_mode", "2", "# DLSS frame generation multiplier: 2..6 = 2x..6x (set by the graphics menu)"),
     ("fsr", "1", "# fsr=0 never offers FSR frame generation (no extra GPU queues, AMD FidelityFX DLLs not loaded)"),
     ("fg_hotkey", "79", "# frame generation on/off key, hex virtual-key code (79 = F10)"),
@@ -277,6 +282,8 @@ const INI_KEYS: [(&str, &str, &str); 16] = [
     ("dlss_preset", "0", "# DLSS preset: 0 = Auto (RTX 40+: M, L at Ultra Performance; RTX 20/30: K), 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)"),
     ("dlss_preset_menu", "1", "# dlss_preset_menu=0 hides the DLSS Preset row and leaves DLSS completely untouched"),
     ("dlssg", "1", "# dlssg=0 does not load DLSS Frame Generation at all"),
+    ("mfg_unlocker", "1", "# mfg_unlocker=0 never loads MFG-Unlocker (only ever loaded on RTX 20 / 30 / 40) and hides its menu switch"),
+    ("dlss_fg_unlocker", "0", "# EXPERIMENTAL DLSS FG Unlocker: 1 = offer DLSS FG on RTX 20 / 30 and 3x - 6x on RTX 40; needs mfg_unlocker=1 (set by the graphics menu)"),
     ("verbose", "0", "# verbose=1 writes detailed logs (ens-fg.log, sl.log in this folder) for troubleshooting"),
     ("ignore_crash_guard", "0", "# ignore_crash_guard=1 loads Streamline even if the last session ended early"),
     ("fg_tag_copy", "0", "# advanced: fg_tag_copy=1 lets Streamline copy depth/motion vectors right away"),
@@ -284,6 +291,9 @@ const INI_KEYS: [(&str, &str, &str); 16] = [
     ("fg_hud_tags", "1", "# advanced: fg_hud_tags=0 gives frame generation no separate HUD image (try it if another mod's on-screen UI flickers with FG on)"),
 ];
 
+pub(crate) fn ini_comment(key: &str) -> &'static str {
+    INI_KEYS.iter().find(|(k, _, _)| *k == key).map_or("", |(_, _, c)| c)
+}
 fn read_cfg(fg: &Path) -> Cfg {
     let p = fg.join("ens-fg.ini");
     let mut txt = std::fs::read_to_string(&p).unwrap_or_default();
@@ -322,7 +332,14 @@ fn read_cfg(fg: &Path) -> Cfg {
             .map(|(_, v)| v.trim() == "1")
             .unwrap_or(d)
     };
-    Cfg { enabled: get("enabled", true), dlssg: get("dlssg", true), verbose: get("verbose", false), ignore_crash_guard: get("ignore_crash_guard", false) }
+    Cfg {
+        enabled: get("enabled", true),
+        dlssg: get("dlssg", true),
+        mfg_unlocker: get("mfg_unlocker", true),
+        dlss_fg_unlocker: get("dlss_fg_unlocker", false),
+        verbose: get("verbose", false),
+        ignore_crash_guard: get("ignore_crash_guard", false),
+    }
 }
 
 // ------------------------------------------------------------------ Streamline FFI (sl 2.14.16)
@@ -467,6 +484,9 @@ fn init_streamline(fg: &Path, cfg: &Cfg) -> Result<State, String> {
     if sl_init == 0 || sl_gipa == 0 {
         return Err("sl.interposer exports missing".into());
     }
+    // MFG-Unlocker (RTX 20 / 30 / 40 only) hooks slInit and what follows: it has to be loaded
+    // while the interposer is present and before slInit.
+    mfg::prepare(fg, cfg.dlssg && cfg.mfg_unlocker);
     let fgw = wide(fg);
     let paths = [fgw.as_ptr()];
     let feats: Vec<u32> = if cfg.dlssg { vec![K_FEATURE_DLSS_G, K_FEATURE_REFLEX, K_FEATURE_PCL] } else { vec![K_FEATURE_REFLEX, K_FEATURE_PCL] };
@@ -503,6 +523,7 @@ fn init_streamline(fg: &Path, cfg: &Cfg) -> Result<State, String> {
     });
     log(&format!("slInit -> {r} (0 = eOk), features={feats:?}"));
     if r != 0 {
+        mfg::streamline_failed();
         return Err(format!("slInit failed with sl::Result {r}"));
     }
     if cfg.dlssg {
@@ -527,7 +548,7 @@ fn state() -> &'static State {
             if sys().is_none() {
                 return State { sl_gipa: 0, sl_gdpa: 0 };
             }
-            let cfg = read_cfg(fg);
+            let mut cfg = read_cfg(fg);
             if !cfg.enabled {
                 log("enabled=0 -> pass-through");
                 return State { sl_gipa: 0, sl_gdpa: 0 };
@@ -563,9 +584,18 @@ fn state() -> &'static State {
                     return State { sl_gipa: 0, sl_gdpa: 0 };
                 }
             }
+            // after a session that ended early with MFG-Unlocker it is not loaded, so Streamline
+            // (FSR FG, RTX 40's own 2x) is not given up because of it
+            cfg.mfg_unlocker = mfg::start(cfg.mfg_unlocker, cfg.dlss_fg_unlocker, unclean == 1 && guard_had_mfg(&sentinel));
+            let with_mfg = mfg::will_load(fg, cfg.dlssg && cfg.mfg_unlocker);
+            let guard = format!("Streamline active; removed 15 s after the game created its Vulkan device\r\nunclean={unclean}\r\nmfg={}\r\n", with_mfg as u32);
+            if with_mfg {
+                // before its code runs: a crash while it loads must count as well
+                let _ = std::fs::write(&sentinel, &guard);
+            }
             match init_streamline(fg, &cfg) {
                 Ok(st) => {
-                    let _ = std::fs::write(&sentinel, format!("Streamline active; removed 15 s after the game created its Vulkan device\r\nunclean={unclean}\r\n"));
+                    let _ = std::fs::write(&sentinel, &guard);
                     let _ = SENTINEL.set(sentinel.clone());
                     log("Streamline active: the game now resolves Vulkan through sl.interposer");
                     // menu rows, frame inputs and DLSS preset hooks (each feature checks its own switch)
@@ -573,6 +603,9 @@ fn state() -> &'static State {
                     st
                 }
                 Err(e) => {
+                    if with_mfg {
+                        let _ = std::fs::remove_file(&sentinel);
+                    }
                     log(&format!("Streamline NOT active ({e}) -> pass-through to system Vulkan"));
                     State { sl_gipa: 0, sl_gdpa: 0 }
                 }
@@ -802,6 +835,10 @@ fn guard_count(sentinel: &Path) -> u32 {
         .unwrap_or(0)
 }
 
+fn guard_had_mfg(sentinel: &Path) -> bool {
+    std::fs::read_to_string(sentinel).is_ok_and(|t| t.lines().any(|l| l.trim() == "mfg=1"))
+}
+
 /// Crash-guard sentinel; cleared 15 s after the game's vkCreateDevice succeeded.
 static SENTINEL: OnceLock<PathBuf> = OnceLock::new();
 fn arm_guard_clear() {
@@ -817,6 +854,7 @@ fn arm_guard_clear() {
 }
 /// orderly shutdown (the game destroyed its Vulkan device): not a crash
 pub(crate) fn guard_clean_exit() {
+    mfg::unmark();
     if let Some(p) = SENTINEL.get() {
         if std::fs::remove_file(p).is_ok() {
             log("game shut down cleanly before 15 s: crash guard cleared");
@@ -1077,7 +1115,7 @@ pub extern "C" fn ens_fg_selftest() -> i32 {
         stabilize_extension_names(ci2.as_ptr() as usize);
         let untouched = arr2[1] == 0x10;
         log(&format!("SELFTEST createDevice names: moved={moved} names_ok={ok_names} bad_ptr_untouched={untouched}"));
-        let fg_ok = fg::selftest() && fg::overlay::selftest() && fg::fsr::selftest() && dlss::selftest() && patch::selftest();
+        let fg_ok = fg::selftest() && fg::overlay::selftest() && fg::fsr::selftest() && dlss::selftest() && patch::selftest() && gpu::selftest() && metering::selftest() && mfg::selftest();
         // last: switches this process's export table for good
         let co_ok = coexist::selftest();
         if p != 0 && rc == 0 && moved && ok_names && untouched && fg_ok && co_ok { 0 } else { 1 }

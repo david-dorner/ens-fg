@@ -31,12 +31,16 @@ To uninstall, delete `Mods\EnshroudedFrameGen` and `vulkan-1.dll`.
 
 | Feature | Needs |
 |---|---|
-| DLSS FG 2x | GeForce RTX 40 series or newer |
-| DLSS FG 3x–6x | GeForce RTX 50 series |
+| DLSS FG 2x | GeForce RTX 40 series or newer; RTX 20 / 30 series with the experimental unlocker |
+| DLSS FG 3x–6x | GeForce RTX 50 series; RTX 20 / 30 / 40 series with the experimental unlocker |
 | FSR FG 2x | a graphics card with a Vulkan driver (AMD / Intel untested) |
 | DLSS Preset | any GeForce RTX card with DLSS or DLAA selected in the game |
 
-Developed and tested on a GeForce RTX 5080. Supports Enshrouded Steam builds 27234833 and
+The unlocker is the switch *DLSS FG Unlocker (Experimental)* in the graphics menu. It is only shown
+on RTX 20 / 30 / 40, is off by default and works without a restart.
+
+Developed and tested on a GeForce RTX 5080. An earlier version of the unlocker integration was tested
+on an RTX 3060 Ti at 2x; RTX 20, RTX 40 and higher modes are untested. Supports Enshrouded Steam builds 27234833 and
 25988036. If something the mod needs fails to start, it turns itself off and the game runs as
 without it. On other game builds, any hook whose code signature is no longer found disables
 only its own feature.
@@ -49,6 +53,11 @@ Streamline (`sl.interposer.dll`) from the mod folder. It then hands the game Str
 point, so DLSS Frame Generation can hook the swap chain. Streamline's own Vulkan calls are
 recognised by their return address and go straight to the real loader. The FidelityFX DLLs
 import the proxy's forwarded exports, which also lead to the real loader.
+
+On RTX 20 / 30 / 40 (unless `mfg_unlocker=0`) the proxy also loads `MFGUnlocker.dll` between the interposer and `slInit`,
+so its Streamline and NGX hooks are in place from the start. `src/gpu.rs` asks NVAPI for the card
+generation first; with an RTX 50 (or newer) in the PC, or without an RTX 20 / 30 / 40, the DLL is
+never loaded. Details: [docs/MFG-UNLOCKER.md](docs/MFG-UNLOCKER.md).
 
 On top of that, a handful of `E8 call` sites in `enshrouded.exe` are redirected (never function
 prologues) to get the frame inputs (depth, motion vectors, camera), to add the menu rows and to
@@ -80,12 +89,16 @@ the game keeps running.
 | `src/fg/overlay.rs` | FPS overlay |
 | `src/game.rs` | exe hooks: camera, upscaler inputs, Frame Generation menu rows, VSync lock |
 | `src/dlss.rs` | DLSS Preset row, NGX preset hints, instant re-create, NGX search path for the mod folder |
+| `src/gpu.rs` | GeForce generation of the installed cards and of the one the game uses |
+| `src/mfg.rs` | MFG-Unlocker companion for RTX 20 / 30 / 40: checks, loading, multiplier limits, runtime check |
 | `src/patch.rs` | call-site redirection, game build detection, signature search |
 | `src/layout.rs` | per game build: code addresses, byte signatures and offsets |
 | `shaders/` | `mv_convert.comp`, `overlay_blend.comp` and their compiled `.spv` (embedded at build time) |
-| `third_party/` | `SHA256SUMS`, NVIDIA/AMD license texts, source list; the DLLs themselves are downloaded, not committed |
+| `third_party/` | `SHA256SUMS`, licenses, upstream source list and [MFG-Unlocker patch note](third_party/MFG-Unlocker-PATCH.md); DLLs are downloaded, not committed |
 | `release/README.txt` | user guide shipped in the zip |
-| `tools/fetch-third-party.ps1` | downloads the NVIDIA / AMD DLLs from their official GitHub releases and verifies them |
+| `docs/MFG-UNLOCKER.md` | how MFG-Unlocker is integrated, log lines, failure handling |
+| `tools/fetch-third-party.ps1` | downloads and verifies NVIDIA / AMD / MFG-Unlocker, then prepares the pinned integration companion |
+| `tools/prepare-mfg-unlocker.ps1` | applies the pinned three-byte overlay disable to the official MFG-Unlocker DLL and verifies the derivative |
 | `tools/selftest.ps1` | loads the built DLL outside the game and runs its self-test (needs a Vulkan driver) |
 | `package.ps1` | fetch, build, verify, and write `dist/EnshroudedFrameGen-<version>.zip` |
 
@@ -109,15 +122,23 @@ and publishes a GitHub Release whose notes are that changelog section (the build
 
 ## Third-party components
 
-The release zip contains unmodified, signed redistributables, each checked against
+The release zip contains NVIDIA/AMD redistributables checked against
 [`third_party/SHA256SUMS`](third_party/SHA256SUMS):
 
 - NVIDIA Streamline SDK 2.14.16 (`sl.interposer`, `sl.common`, `sl.dlss_g`, `sl.pcl`, `sl.reflex`,
   `NvLowLatencyVk`)
 - NVIDIA DLSS SDK 310.9.16 (`nvngx_dlss`, `nvngx_dlssg`)
 - AMD FidelityFX SDK 2.4.0 (`amd_fidelityfx_loader_vk`, `amd_fidelityfx_framegeneration_vk`)
+- MFG-Unlocker v1.8.1: official DLL SHA-256 `9e2173a1...1e8fa7`; packaged integration
+  derivative `MFGUnlocker.dll` SHA-256 `043c03da...99cdc`. The derivative only makes
+  `OverlayAllowed()` return false; see [the patch note](third_party/MFG-Unlocker-PATCH.md).
 
-Their licenses are in [`third_party/licenses`](third_party/licenses) and ship in the zip.
+The NVIDIA and AMD files are Authenticode-signed. MFG-Unlocker and its integration copy are
+not Authenticode-signed; the release zip, official DLL and integration copy hashes are
+pinned. The companion loads only from the mod folder. Its MIT licence and third-party notice
+(including Intel-derived XeSS program data and Dear ImGui, MinHook and Ultimate ASI Loader
+terms) are in
+[`third_party/licenses`](third_party/licenses) and ship in the zip.
 
 ## License
 

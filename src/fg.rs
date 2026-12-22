@@ -477,6 +477,7 @@ fn set_mode_raw(fr: &mut Frame, frames: u32) {
         ui_recomposition: 0,
         dyn_target_fps: 0.0,
     };
+    mfg::before_options(frames);
     // SAFETY: documented signature; options struct outlives the call.
     let r = in_sl(|| unsafe { f(&VP, &o) });
     log(&format!("FG: slDLSSGSetOptions(mode={}, generated frames {frames}) -> {r} at frame {}", if on { "ON" } else { "off" }, fr.n));
@@ -485,8 +486,12 @@ fn set_mode_raw(fr: &mut Frame, frames: u32) {
         fr.sent_flags = flags;
         if on {
             fr.state_check_in = 30;
+            mfg::options_accepted(frames);
+        } else {
+            mfg::options_off();
         }
     } else if on {
+        mfg::unmark();
         fr.errors += 10;
     }
 }
@@ -578,6 +583,9 @@ fn query_caps(s: &Sl) {
     let m = SL_MODULE.load(SeqCst) as HMODULE;
     let f = proc(m, "slIsFeatureSupported");
     let pd = PHYS_DEV.load(SeqCst);
+    if mfg::active() {
+        log(&format!("FG: MFG-Unlocker companion: {}", mfg::status()));
+    }
     let supported = if f != 0 && pd != 0 {
         type F = unsafe extern "C" fn(u32, *const AdapterInfo) -> i32;
         let ai = AdapterInfo { b: base(G_ADAPTER, 1), luid: 0, luid_size: 0, vk_physical_device: pd };
@@ -600,11 +608,40 @@ fn query_caps(s: &Sl) {
         }
         log(&format!("FG: capabilities: numFramesToGenerateMax={} -> multipliers up to {max_mult}x (rc {r}), vsync with FG supported={}", st.frames_max, st.vsync_ok == 1));
     }
+    if mfg::active() {
+        log(&format!("FG: {:?} with MFG-Unlocker: DLSS FG offered now={} up to {}x (Streamline reports {max_mult}x)", crate::gpu::game_family(), supported && !mfg::locked(), mfg::limit(max_mult)));
+    }
     CAP_MAX_MULT.store(if supported { max_mult.max(2) } else { 1 }, SeqCst);
     CAP_SUPPORTED.store(if supported { 1 } else { 2 }, SeqCst);
     if !supported {
-        log("FG: this GPU/driver does not support DLSS Frame Generation (needs GeForce RTX 40 series or newer) -> option locked");
+        if mfg::active() {
+            log("FG: Streamline still reports DLSS Frame Generation unsupported after the MFG-Unlocker companion loaded -> option locked; check the MFG-Unlocker adapter, startup and provider log lines");
+        } else {
+            log("FG: this GPU/driver does not support DLSS Frame Generation (needs GeForce RTX 40 series or newer, or RTX 20 / 30 with MFG-Unlocker loaded) -> option locked");
+        }
     }
+}
+
+/// Streamline's maximum again (only ever raised). `frames_max` does not reset on a query, but the
+/// presented count does: at most every 300 frames, and only with MFG-Unlocker.
+fn refresh_max(s: &Sl) {
+    let Some(f) = s.dlssg_state else { return };
+    // SAFETY: zeroed POD with header filled; SL writes into it.
+    let mut st: DlssgState = unsafe { std::mem::zeroed() };
+    st.b = base(G_DLSSG_STATE, 4);
+    if in_sl(|| unsafe { f(&VP, &mut st, std::ptr::null()) }) != 0 {
+        return;
+    }
+    let max = (st.frames_max.min(5) + 1).max(2);
+    if max > CAP_MAX_MULT.load(Relaxed) {
+        CAP_MAX_MULT.store(max, SeqCst);
+        log(&format!("FG: Streamline now reports up to {max}x"));
+    }
+}
+
+/// Highest multiplier to offer now: Streamline's, limited by the unlocker's menu switch on RTX 20 - 40.
+pub fn max_mult() -> u32 {
+    mfg::limit(CAP_MAX_MULT.load(Relaxed))
 }
 
 /// DLSS FG generated frames for this frame (0 = DLSS FG off).
@@ -612,7 +649,7 @@ fn effective_frames() -> u32 {
     if effective_backend() != 1 {
         return 0;
     }
-    let max = CAP_MAX_MULT.load(Relaxed).max(2);
+    let max = max_mult().max(2);
     dlss_mult().clamp(2, max) - 1
 }
 
@@ -625,7 +662,7 @@ pub fn requested_backend() -> u32 {
 }
 /// DLSS FG is possible on this GPU / FSR FG is possible in this session.
 pub fn dlss_available() -> bool {
-    enabled() && CAP_SUPPORTED.load(Relaxed) == 1
+    enabled() && CAP_SUPPORTED.load(Relaxed) == 1 && !mfg::locked()
 }
 pub fn fsr_available() -> bool {
     enabled() && cfg().fsr && fsr::available()
@@ -642,7 +679,7 @@ pub fn effective_backend() -> u32 {
 pub fn request_backend(b: u32) {
     let b = b.min(2);
     if REQUESTED_BACKEND.swap(b, SeqCst) != b {
-        set_ini("fg_backend", &b.to_string(), "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX 40 and newer), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)");
+        set_ini("fg_backend", &b.to_string(), "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)");
     }
 }
 /// DLSS FG multiplier asked for (2..6).
@@ -753,7 +790,7 @@ pub(crate) fn set_ini(key: &str, value: &str, comment: &str) {
     let _ = std::fs::write(&p, out.join("\r\n") + "\r\n");
 }
 
-fn foreground_is_ours() -> bool {
+pub(crate) fn foreground_is_ours() -> bool {
     #[link(name = "user32")]
     extern "system" {
         fn GetForegroundWindow() -> usize;
@@ -861,9 +898,20 @@ fn pre_present() {
             log(&format!("OVERLAY: {}", if on { "on" } else { "off" }));
         }
         fr.okey_was_down = odown;
+        // Streamline's count resets on every query: asked once per frame for all who need it
+        let checking = fr.cur_frames > 0 && mfg::checking();
+        let presented = if fr.cur_frames > 0 && (checking || overlay::visible()) { frames_presented(s) } else { None };
+        if checking {
+            // on failure max_mult() / dlss_available() change: the wanted state follows below
+            mfg::check(foreground_is_ours(), presented);
+        }
+        // with MFG-Unlocker: its higher maximum can appear after the first query
+        if fr.n % 300 == 0 && fr.n <= 6000 && CAP_SUPPORTED.load(Relaxed) == 1 && CAP_MAX_MULT.load(Relaxed) < 6 && mfg::may_raise_limit() {
+            refresh_max(s);
+        }
         if overlay::visible() {
             let shown = if fr.cur_frames > 0 {
-                frames_presented(s)
+                presented
             } else if fsr::active() {
                 fsr::shown()
             } else {

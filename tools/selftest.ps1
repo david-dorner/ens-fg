@@ -2,8 +2,8 @@
 # forwarding, the vkCreateDevice name fix, Streamline start-up, and the internal checks of the
 # fg / overlay / fsr / dlss / patch modules. Needs a Vulkan driver (System32\vulkan-1.dll), so it
 # is meant for a local machine, not CI. The DLL is staged in a temporary game-like folder
-# (vulkan-1.dll + Mods\EnshroudedFrameGen with the third_party DLLs) and loaded in a child
-# PowerShell, so the DLL is unloaded again afterwards. Exit code 0 = passed.
+# (vulkan-1.dll + Mods\EnshroudedFrameGen with the third_party DLLs and the integration
+# MFG-Unlocker copy) and loaded in a child PowerShell. Exit code 0 = passed.
 param([string]$Dll = (Join-Path (Split-Path $PSScriptRoot -Parent) "target\release\vulkan_1.dll"))
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
@@ -14,7 +14,12 @@ New-Item -ItemType Directory -Path $mod -Force | Out-Null
 try {
     $host_dll = Join-Path $tmp "vulkan-1.dll"
     Copy-Item $Dll $host_dll
-    Get-ChildItem (Join-Path $root "third_party") -Filter *.dll | Copy-Item -Destination $mod
+    Get-ChildItem (Join-Path $root "third_party") -Filter *.dll |
+        Where-Object { $_.Name -notin @("MFGUnlocker.dll", "MFGUnlocker.integration.dll") } |
+        Copy-Item -Destination $mod
+    $mfg = Join-Path $root "third_party\MFGUnlocker.integration.dll"
+    if (-not (Test-Path -LiteralPath $mfg)) { throw "$mfg not found (run tools\fetch-third-party.ps1 first)" }
+    Copy-Item -LiteralPath $mfg -Destination (Join-Path $mod "MFGUnlocker.dll")
     $child = Join-Path $tmp "run.ps1"
     Set-Content -Path $child -Encoding ASCII -Value @'
 param([string]$Path)
