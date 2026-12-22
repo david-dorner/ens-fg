@@ -21,7 +21,7 @@ Requirements
   * FSR FG: a graphics card with a Vulkan driver (it runs on the GPU like any shader).
   * DLSS Preset: an NVIDIA RTX card with DLSS or DLAA selected in the game.
 
-Tested on: GeForce RTX 5080; an earlier version of the unlocker on an RTX 3060 Ti at 2x. RTX 20
+Tested on: GeForce RTX 5080; the unlocker on an RTX 3060 Ti at 2x - 6x. RTX 20
 and RTX 40 are untested. AMD and Intel graphics cards are untested; on them the mod either
 offers FSR FG or, if anything it needs does not start, turns itself off and the game runs
 normally.

@@ -1,0 +1,12 @@
+# Changelog for the Nexus Mods page: one section per version, one line per entry, plain text.
+# .github/workflows/nexus.yml uploads the section of the released version.
+
+## 1.2.3
+New (experimental): "DLSS FG Unlocker" switch in Settings > Graphics for GeForce RTX 20, 30 and 40 cards. Off by default, no restart needed.
+RTX 20 / 30: unlocks DLSS Frame Generation, 2x to 6x.
+RTX 40: unlocks 3x to 6x (2x works without it, as before).
+Tested on an RTX 3060 Ti at 2x to 6x. RTX 20 and RTX 40 are not tested yet, so feedback is welcome.
+If a mode above 2x does not work on your card, the mod goes back to 2x by itself.
+Uses MFG-Unlocker 1.8.1 by dashdogy, which is included. Nothing extra to install.
+Nothing changes on RTX 50, GTX, AMD and Intel cards.
+Thanks to Miuzarte for the integration and the RTX 30 testing!

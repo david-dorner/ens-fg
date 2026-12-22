@@ -97,6 +97,7 @@ the game keeps running.
 | `third_party/` | `SHA256SUMS`, licenses, upstream source list and [MFG-Unlocker patch note](third_party/MFG-Unlocker-PATCH.md); DLLs are downloaded, not committed |
 | `release/README.txt` | user guide shipped in the zip |
 | `docs/MFG-UNLOCKER.md` | how MFG-Unlocker is integrated, log lines, failure handling |
+| `docs/nexus/` | description and changelog of the Nexus Mods page, uploaded by `.github/workflows/nexus*.yml` |
 | `tools/fetch-third-party.ps1` | downloads and verifies NVIDIA / AMD / MFG-Unlocker, then prepares the pinned integration companion |
 | `tools/prepare-mfg-unlocker.ps1` | applies the pinned three-byte overlay disable to the official MFG-Unlocker DLL and verifies the derivative |
 | `tools/selftest.ps1` | loads the built DLL outside the game and runs its self-test (needs a Vulkan driver) |

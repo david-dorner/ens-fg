@@ -1,0 +1,30 @@
+name: nexus-description
+
+# Puts docs/nexus/description.bbcode on the Nexus Mods page when it changes on main.
+# Stops if the page was edited on the website (see tools/nexus-description.py).
+
+on:
+  push:
+    branches: [main]
+    paths: [docs/nexus/description.bbcode]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-description
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # the script compares the page with earlier versions of the file
+          fetch-depth: 0
+      - run: python3 tools/nexus-description.py
+        env:
+          NEXUSMODS_API_KEY: ${{ secrets.NEXUSMODS_API_KEY }}

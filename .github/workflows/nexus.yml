@@ -1,0 +1,99 @@
+name: nexus
+
+# Uploads the two zips of a GitHub release to Nexus Mods (mod 510) as new versions of the existing files.
+# Runs after a release build (build.yml), or by hand for one version, e.g. to retry.
+# The page description has its own workflow: nexus-description.yml.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      NEXUSMODS_API_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v1.2.3"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-upload
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the release and see what Nexus already has
+        id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag must look like v1.2.3"; exit 1; }
+          ver="${TAG#v}"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          mkdir dl
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dl \
+            --pattern "EnshroudedFrameGen-$ver.zip" --pattern "EnshroudedFrameGen-$ver-kiln.zip"
+          unzip -tq "dl/EnshroudedFrameGen-$ver.zip"
+          unzip -tq "dl/EnshroudedFrameGen-$ver-kiln.zip"
+
+          awk -v h="## $ver" '{ sub(/\r$/, "") } /^## /{ on = ($0 == h); next } on && NF' docs/nexus/changelog.txt > changelog.txt
+          [ -s changelog.txt ] || { echo "::error::docs/nexus/changelog.txt has no section '## $ver'"; exit 1; }
+          { echo 'changelog<<ENS_FG_EOF'; cat changelog.txt; echo 'ENS_FG_EOF'; } >> "$GITHUB_OUTPUT"
+
+          # A version that is already on Nexus is skipped, so a retry cannot upload it twice.
+          curl -sS --fail --retry 3 -m 30 -H 'Content-Type: application/json' https://api.nexusmods.com/v2/graphql \
+            -d '{"query":"{ modFiles(modId:510, gameId:5811){ version groupId } }"}' > files.json
+          jq -e '.data.modFiles | length > 0' files.json > /dev/null
+          for f in manual:8561967 kiln:8601954; do
+            n=$(jq --arg v "$ver" --argjson g "${f#*:}" '[.data.modFiles[] | select(.version == $v and .groupId == $g)] | length' files.json)
+            echo "${f%%:*}: $n file(s) of $ver on Nexus"
+            echo "${f%%:*}=$n" >> "$GITHUB_OUTPUT"
+          done
+
+      # The action is pinned to the commit of v1.0.0-beta.11: it gets the API key.
+      - name: Upload the Kiln zip
+        if: steps.prep.outputs.kiln == '0'
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: "8601954"
+          filename: dl/EnshroudedFrameGen-${{ steps.prep.outputs.version }}-kiln.zip
+          display_name: EnshroudedFrameGen ${{ steps.prep.outputs.version }} Kiln
+          version: ${{ steps.prep.outputs.version }}
+          description: For the Kiln launcher only. Drag the zip onto the Kiln launcher. Kiln installs and manages the mod. Do not extract it into the game folder.
+          category: main
+          primary_mod_manager_download: "false"
+          allow_mod_manager_download: "true"
+          show_requirements_pop_up: "false"
+
+      - name: Upload the manual-install zip, mod version and changelog
+        if: steps.prep.outputs.manual == '0'
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: "8561967"
+          filename: dl/EnshroudedFrameGen-${{ steps.prep.outputs.version }}.zip
+          display_name: EnshroudedFrameGen ${{ steps.prep.outputs.version }}
+          version: ${{ steps.prep.outputs.version }}
+          description: Manual install. Extract the whole zip into the Enshrouded game folder (the folder with enshrouded.exe). Also works next to Kiln.
+          category: main
+          primary_mod_manager_download: "true"
+          allow_mod_manager_download: "true"
+          show_requirements_pop_up: "false"
+          update_mod_version: "true"
+          mod_id: "24958054957566"
+          changelog: ${{ steps.prep.outputs.changelog }}
