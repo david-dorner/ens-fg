@@ -77,7 +77,7 @@ jobs:
           description: For the Kiln launcher only. Drag the zip onto the Kiln launcher. Kiln installs and manages the mod. Do not extract it into the game folder.
           category: main
           primary_mod_manager_download: "false"
-          allow_mod_manager_download: "true"
+          allow_mod_manager_download: "false"
           show_requirements_pop_up: "false"
 
       - name: Upload the manual-install zip, mod version and changelog
@@ -92,7 +92,7 @@ jobs:
           description: Manual install. Extract the whole zip into the Enshrouded game folder (the folder with enshrouded.exe). Also works next to Kiln.
           category: main
           primary_mod_manager_download: "true"
-          allow_mod_manager_download: "true"
+          allow_mod_manager_download: "false"
           show_requirements_pop_up: "false"
           update_mod_version: "true"
           mod_id: "24958054957566"
