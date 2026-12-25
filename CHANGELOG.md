@@ -4,6 +4,33 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.2.4] - 2026-12-25
+
+### Fixed
+- DLSS FG: the game froze for up to 0.3 seconds when closing the map in your base with The Worst Map
+  Mod installed. That mod takes a photo of the base from high above while the map is open, and DLSS FG
+  was switched off for it and had to load again. It now keeps running. When it does pause (menus,
+  loading), it stays loaded; it is unloaded when you switch it off or to FSR FG.
+- DLSS FG and FSR FG: when the camera jumps to another place, the frames before and after the jump are
+  no longer blended.
+- DLSS FG: Reflex did not stay on after the resolution, VSync, HDR or frame generation type changed.
+- DLSS FG Unlocker: going quickly from 3x or higher back to 2x could limit it to 2x until restart. An
+  open menu can no longer make its check fail either.
+- DLSS Preset "Auto" picked the RTX 20 / 30 preset on RTX 40 / 50 cards when DLSS FG was not available
+  (for example with Windows' GPU scheduling off).
+- HDR: no extra work on the graphics card any more while frame generation is Off.
+- FSR FG: no repeated stutter when video memory is full.
+- `ens-fg.ini` saved in another text encoding was ignored and could lose its settings.
+- A DLSS version chosen with DLSS Swapper is tried again at the next start if copying it failed.
+- `slDLSSGSetOptions` "off" is not sent every frame any more when Streamline refuses it.
+
+### Changed
+- `ens-fg.log` explains more by itself: why frame generation paused and what coming back cost, camera
+  jumps, long frames, the game version, other DLLs in the game with their versions, and a summary.
+- Your Windows user name is no longer written to `ens-fg.log`. A log over 2 MB is moved to
+  `ens-fg.old.log` when the game starts.
+- Long lists that only matter for development are written with `verbose=1` only.
+
 ## [1.2.3] - 2026-12-23
 
 ### Added

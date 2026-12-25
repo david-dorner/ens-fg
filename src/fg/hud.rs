@@ -560,7 +560,7 @@ unsafe extern "system" fn w_dispatch(cmd: usize, x: u32, y: u32, z: u32) {
     if pending_has(cmd) {
         let p = pending_take(cmd);
         let (w, h) = (SWAP_W.load(Relaxed), SWAP_H.load(Relaxed));
-        if z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8) && !disabled() {
+        if z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8) && !disabled() && super::effective_backend() != 0 {
             if let Some(p) = p {
                 if catch_unwind(AssertUnwindSafe(|| replay(&p, x, y))).is_err() {
                     disable("panic in replay (caught)");
@@ -777,6 +777,16 @@ fn ensure_res(d: &Dev, w: u32, h: u32, fmt: u32) -> bool {
             return true;
         }
     }
+    // hud-less HDR: STORAGE | SAMPLED | TRANSFER_SRC (our compute pass writes it); SDR: TRANSFER_DST
+    // | SAMPLED | TRANSFER_SRC (a copy writes it; no storage: optional for SDR formats);
+    // transparent UI: SAMPLED | TRANSFER_DST
+    let usage = if fmt == 64 { 0x08 | 0x04 | 0x01 } else { 0x02 | 0x04 | 0x01 };
+    let Some(hudless) = make_image(d, w, h, fmt, usage) else { return false };
+    let Some(clear_ui) = make_image(d, w, h, 37, 0x04 | 0x02) else {
+        free_img(d, hudless); // never used by the GPU
+        return false;
+    };
+    // the old ones are only given up now: after a failure above they stay known (and freed later)
     let retire_at = FRAME_NO.load(Relaxed) + 16;
     let mut retired = Vec::new();
     let mut rings = Vec::new();
@@ -786,15 +796,6 @@ fn ensure_res(d: &Dev, w: u32, h: u32, fmt: u32) -> bool {
         retired.push((retire_at, old.clear_ui));
         rings = old.rings;
     }
-    // hud-less HDR: STORAGE | SAMPLED | TRANSFER_SRC (our compute pass writes it); SDR: TRANSFER_DST
-    // | SAMPLED | TRANSFER_SRC (a copy writes it; no storage: optional for SDR formats);
-    // transparent UI: SAMPLED | TRANSFER_DST
-    let usage = if fmt == 64 { 0x08 | 0x04 | 0x01 } else { 0x02 | 0x04 | 0x01 };
-    let Some(hudless) = make_image(d, w, h, fmt, usage) else { return false };
-    let Some(clear_ui) = make_image(d, w, h, 37, 0x04 | 0x02) else {
-        retired.push((retire_at, hudless));
-        return false;
-    };
     log(&format!("FG-HUD: hud-less target {w}x{h} format {fmt} ({}) + transparent UI image created", if fmt == 64 { "HDR" } else { "SDR" }));
     *g = Some(Res { w, h, fmt, hudless, clear_ui, ui_cleared: false, rings, retired });
     true

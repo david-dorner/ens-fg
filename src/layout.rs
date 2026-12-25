@@ -6,7 +6,8 @@
 //! other build the signatures of the layout that matches it are used (see patch::detect).
 //!
 //! Offsets NOT listed here were checked to be the same in both builds: camera control object
-//! (+0x20b8..+0x20c4), upscaler parameter block, texture descriptor and pool, upscaler object
+//! (+0x20b8..+0x20c4), upscaler parameter block (its projection copy +0x90..+0x98 is compared with
+//! the view's +0x70..+0x78 every frame, see fg/camera.rs), texture descriptor and pool, upscaler object
 //! (U+0, +0x10, +0x29, +0x2c; renderer = U - 0xf38, renderer+0x1110), DLSS context (+0xd4, +0xe0,
 //! +0xe8), UI list struct, options manager pointer (root global +0xd0).
 

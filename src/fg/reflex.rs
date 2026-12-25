@@ -51,9 +51,15 @@ pub fn mod_drives() -> bool {
     !native() || (cfg().reflex && (effective_backend() != 0 || fsr::active()))
 }
 
-/// The driver must not see this swap-chain handle.
+/// The sleep mode belongs to one swap-chain, and Streamline does not carry it over to a new one.
+static REAPPLY: AtomicBool = AtomicBool::new(false);
+pub(super) fn new_swapchain() {
+    REAPPLY.store(true, SeqCst);
+}
+
+/// The driver must not see this swap-chain handle (FidelityFX's, or one already destroyed).
 fn foreign(sc: u64) -> bool {
-    catch_unwind(|| fsr::owns(sc)).unwrap_or(false)
+    catch_unwind(|| fsr::owns(sc) || is_dead(sc)).unwrap_or(false)
 }
 
 pub fn wrap(name: &str, r: usize) -> Option<usize> {
@@ -174,7 +180,8 @@ pub(super) fn sync(s: &Sl) {
     };
     let Ok(mut applied) = APPLIED.lock() else { return };
     let before = *applied;
-    if before == Some(want) {
+    let again = want.0 != 0 && REAPPLY.swap(false, SeqCst);
+    if before == Some(want) && !again {
         return;
     }
     *applied = Some(want);

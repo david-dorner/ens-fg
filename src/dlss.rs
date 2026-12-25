@@ -95,17 +95,17 @@ fn name_of(p: u32) -> &'static str {
 }
 
 /// GPU generation for Auto: 2 = RTX 40 series or newer, 1 = RTX 20/30 series, 0 = unknown.
-/// "40 or newer" = the GPU supports DLSS Frame Generation (Streamline's own check), so a future
-/// generation is recognised without a list of names.
+/// Decided by the GPU's architecture (every newer one counts as "40 or newer"). DLSS FG support only
+/// helps when that is not known, and a "no" says nothing: Windows' GPU scheduling being off or an
+/// old driver cause it on an RTX 40 / 50 too.
 fn gpu_class() -> u32 {
-    // with MFG-Unlocker Streamline reports DLSS-G support on RTX 20 / 30 as well
-    if matches!(crate::gpu::game_family(), crate::gpu::Family::Turing | crate::gpu::Family::Ampere) {
-        return 1;
-    }
-    match crate::fg::CAP_SUPPORTED.load(Relaxed) {
-        1 => 2,
-        2 => 1,
-        _ => 0,
+    use crate::gpu::Family;
+    match crate::gpu::game_family() {
+        Family::Turing | Family::Ampere => 1,
+        Family::Ada | Family::Native => 2,
+        // with MFG-Unlocker Streamline reports DLSS-G support on RTX 20 / 30 as well
+        Family::Other if crate::fg::CAP_SUPPORTED.load(Relaxed) == 1 && !crate::mfg::active() => 2,
+        Family::Other => 0,
     }
 }
 

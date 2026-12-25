@@ -19,6 +19,8 @@ use super::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
+pub mod camera;
+pub mod diag;
 pub mod fsr;
 mod gpu;
 mod hud;
@@ -50,10 +52,15 @@ pub struct FgCfg {
     /// hud-less + UI images for frame generation (fg_hud_tags=0: none, e.g. for a mod that draws
     /// its own UI after the game's composite)
     pub hud_tags: bool,
+    /// hidden test switch (camera::test_disturb)
+    pub test_pause: bool,
 }
 pub static CFG: OnceLock<FgCfg> = OnceLock::new();
 fn cfg() -> &'static FgCfg {
-    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, overlay: false, overlay_hotkey: 0x78, hud_tags: true })
+    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false })
+}
+pub fn test_pause() -> bool {
+    cfg().test_pause
 }
 pub fn read_fg_cfg(txt: &str) -> FgCfg {
     let get = |k: &str| txt.lines().filter_map(|l| l.split_once('=')).find(|(a, _)| a.trim() == k).map(|(_, v)| v.trim().to_string());
@@ -86,6 +93,7 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
         overlay: b("overlay", false),
         overlay_hotkey: key("overlay_hotkey", 0x78),
         hud_tags: b("fg_hud_tags", true),
+        test_pause: b("fg_test_pause", false),
     }
 }
 
@@ -252,6 +260,9 @@ const BUF_MVEC: u32 = 1;
 const BUF_HUDLESS: u32 = 2;
 const BUF_UI: u32 = 23;
 const FLAG_MENU_DETECTION: u32 = 1 << 4;
+/// eRetainResourcesWhenOff: "off" only pauses. Without it Streamline frees the DLSS-G feature and
+/// builds it again at the next "on": a freeze of about 0.3 s after every menu.
+const FLAG_RETAIN: u32 = 1 << 3;
 const LIFE_ONLY_VALID_NOW: u32 = 0;
 const LIFE_VALID_UNTIL_PRESENT: u32 = 1;
 const PCL_SIM_START: u32 = 0;
@@ -339,7 +350,7 @@ fn sl() -> Option<&'static Sl> {
 const VP: ViewportHandle = ViewportHandle { b: base(G_VIEWPORT, 1), value: 0 };
 
 // ------------------------------------------------------------------ per-frame state
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Cam {
     pub pos: [i64; 3],
     pub q: [f32; 4],
@@ -359,19 +370,31 @@ struct Frame {
     last_backend: u32,
     /// generated frames currently set in Streamline (0 = off)
     cur_frames: u32,
+    /// DLSS-G is only paused (a menu): Streamline still holds its resources
+    kept: bool,
+    /// Streamline may hold a DLSS-G feature: set by an accepted "on", cleared only when it has
+    /// certainly been released (a present after "off, released", or slFreeResources)
+    loaded: bool,
+    /// the options last accepted were "off, released": Streamline releases at its next present
+    releasing: bool,
+    /// Streamline refused "off": not sent again before this frame
+    off_retry_at: u64,
+    /// effective_backend() at the last present
+    seen_backend: u32,
     caps_done: bool,
     resume_wait: u32,
     key_was_down: bool,
     okey_was_down: bool,
     prev_cam: Option<Cam>,
     delayed_cam: Option<Cam>,
+    /// camera of the last frame with usable inputs, DLSS and FSR (for camera cuts)
+    last_cam: Option<Cam>,
     last_rw: u32,
     last_rh: u32,
     errors: u32,
     dead: bool,
     state_check_in: u32,
     last_logged_rc: (i32, i32),
-    eval_logged: u32,
     detail_logged: u32,
     res: [Resource; 2],
     hud_res: [Resource; 2],
@@ -381,6 +404,8 @@ struct Frame {
     sent_flags: u32,
     /// Streamline reported a DLSS-G error status this many times
     status_errors: u32,
+    /// resume_wait runs because of this DLSS-G status
+    status_wait: Option<u32>,
 }
 // SAFETY: plain data; raw pointers inside are never dereferenced by us.
 unsafe impl Send for Frame {}
@@ -434,24 +459,46 @@ fn note_err(fr: &mut Frame, what: &str, r: i32) {
     if fr.errors >= MAX_ERRORS && !fr.dead {
         fr.dead = true;
         log("FG: too many Streamline errors -> frame generation switched off for this session (game continues normally)");
-        set_mode_raw(fr, 0);
+        set_mode_raw(fr, 0, false);
     }
 }
 
-/// DLSSGOptions flags for this frame: menu detection only while the UI buffer is tagged.
-fn wanted_flags(fr: &Frame) -> u32 {
-    if fr.hud_frame + 2 >= fr.n && fr.hud_frame > 0 {
-        FLAG_MENU_DETECTION
+/// DLSSGOptions flags while DLSS-G is on: menu detection only while the UI buffer is tagged, and
+/// not while the unlocker's check counts frames (a detected menu would look like a failure).
+/// The retain flag is needed here too: Streamline itself switches a frame without constants off.
+fn wanted_flags(fr: &Frame, frames: u32) -> u32 {
+    let tagged = fr.hud_frame + 2 >= fr.n && fr.hud_frame > 0;
+    option_flags(tagged && !mfg::unverified(frames), true)
+}
+fn option_flags(menu_detection: bool, keep: bool) -> u32 {
+    (if menu_detection { FLAG_MENU_DETECTION } else { 0 }) | (if keep { FLAG_RETAIN } else { 0 })
+}
+
+/// What to send Streamline this frame: Some((generated frames, keep)) or None (nothing new).
+/// `want` = what the user asked for, `should` = what can run now. A pause (menu, map) keeps the
+/// resources; when DLSS FG is no longer wanted they are released, also if it was paused already
+/// (the setting is usually changed inside a menu).
+fn mode_change(cur: u32, kept: bool, want: u32, should: u32) -> Option<(u32, bool)> {
+    if should != cur {
+        Some((should, want > 0))
+    } else if should == 0 && want == 0 && kept {
+        Some((0, false))
     } else {
-        0
+        None
     }
 }
 
-fn set_mode_raw(fr: &mut Frame, frames: u32) {
+/// `keep` (only for frames = 0): true = pause, false = Streamline releases DLSS-G's resources at
+/// its next present. Before a swap-chain re-creation it must be false: Streamline does not notice
+/// a changed image format and would go on with resources made for the old one.
+fn set_mode_raw(fr: &mut Frame, frames: u32, keep: bool) {
     let on = frames > 0;
+    if on && fr.dead {
+        return;
+    }
     let Some(s) = sl() else { return };
     let Some(f) = s.dlssg_set else { return };
-    let flags = wanted_flags(fr);
+    let flags = if on { wanted_flags(fr, frames) } else { option_flags(false, keep) };
     let o = DlssgOptions {
         b: base(G_DLSSG_OPT, 5),
         mode: on as u32,
@@ -480,8 +527,23 @@ fn set_mode_raw(fr: &mut Frame, frames: u32) {
     mfg::before_options(frames);
     // SAFETY: documented signature; options struct outlives the call.
     let r = in_sl(|| unsafe { f(&VP, &o) });
-    log(&format!("FG: slDLSSGSetOptions(mode={}, generated frames {frames}) -> {r} at frame {}", if on { "ON" } else { "off" }, fr.n));
-    if r == 0 {
+    // eWarnOutOfVRAM (39): Streamline has applied the options, it only warns
+    let ok = r == 0 || r == 39;
+    log(&format!("FG: slDLSSGSetOptions(mode={}, generated frames {frames}) -> {r} at frame {}", if on { "ON" } else if keep { "off, paused" } else { "off, released" }, fr.n));
+    // a refused release is not sent again every frame; a refused "on" changes nothing
+    if !on {
+        fr.kept = keep && ok;
+        fr.releasing = !keep && ok;
+        if !ok {
+            fr.off_retry_at = fr.n + 60;
+            fr.errors += 10;
+        }
+    } else if ok {
+        fr.kept = false;
+        fr.releasing = false;
+        fr.loaded = true;
+    }
+    if ok {
         fr.cur_frames = frames;
         fr.sent_flags = flags;
         if on {
@@ -493,6 +555,53 @@ fn set_mode_raw(fr: &mut Frame, frames: u32) {
     } else if on {
         mfg::unmark();
         fr.errors += 10;
+    }
+}
+
+/// A present went through Streamline: a release asked for before it has happened now. (Not through
+/// with_frame: also counts once frame generation is switched off for the session.)
+fn note_streamline_present() {
+    if let Ok(mut g) = FRAME.lock() {
+        if let Some(fr) = g.as_mut().filter(|fr| fr.releasing) {
+            fr.releasing = false;
+            fr.loaded = false;
+        }
+    }
+}
+
+/// Releases DLSS-G now if Streamline still holds it (it only does so by itself at a present, and
+/// there is none after a pause when the game quits). Must happen while the game's device and NGX
+/// still exist: the game closes NGX before its device, and Streamline would then release a
+/// feature that is gone. Only called when no frame is in flight on the game's side.
+fn release_dlssg(why: &str) {
+    let Ok(mut g) = FRAME.lock() else { return };
+    let Some(fr) = g.as_mut().filter(|fr| fr.loaded) else { return };
+    if SL_DOWN.load(SeqCst) || crate::DEVICE.load(SeqCst) == 0 {
+        return;
+    }
+    let f = proc(SL_MODULE.load(SeqCst) as HMODULE, "slFreeResources");
+    let (Some(v), true) = (gpu::Vk::get(), f != 0) else {
+        log("FG: DLSS-G cannot be released early (slFreeResources or Vulkan functions missing)");
+        return;
+    };
+    let t = std::time::Instant::now();
+    let idle = gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
+    if idle != 0 {
+        log(&format!("FG: DLSS-G not released early: vkDeviceWaitIdle -> {idle}"));
+        return;
+    }
+    if fr.cur_frames > 0 || fr.kept {
+        set_mode_raw(fr, 0, false);
+    }
+    // SAFETY: documented sl.interposer export, sl::Result slFreeResources(Feature, const
+    // ViewportHandle&); the device is alive and idle.
+    let r = in_sl(|| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u32, *const ViewportHandle) -> i32>(f)(K_FEATURE_DLSS_G, &VP) });
+    log(&format!("FG: DLSS-G released ({why}): slFreeResources -> {r} (0 = eOk), {} ms, frame {}", t.elapsed().as_millis(), fr.n));
+    if r == 0 {
+        fr.loaded = false;
+        fr.kept = false;
+        fr.releasing = false;
+        fr.cur_frames = 0;
     }
 }
 
@@ -539,9 +648,9 @@ fn pause_for_window(why: &str, suboptimal: bool) {
                 }
                 LAST_SUBOPTIMAL.store(fr.n.max(1), Relaxed);
             }
-            if fr.cur_frames > 0 {
+            if fr.cur_frames > 0 || fr.kept {
                 log(&format!("FG: {why} -> frame generation off until the swap-chain is re-created"));
-                set_mode_raw(fr, 0);
+                set_mode_raw(fr, 0, false);
             }
             fr.resume_wait = fr.resume_wait.max(30);
         })
@@ -768,7 +877,17 @@ pub fn reflex_row(cur: u32) -> ReflexRow {
 
 pub(crate) fn set_ini(key: &str, value: &str, comment: &str) {
     let p = dirs().1.join("ens-fg.ini");
-    let txt = std::fs::read_to_string(&p).unwrap_or_default();
+    // called from the menu and the present path: one read-change-write at a time
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let txt = match crate::read_ini(&p) {
+        Ok((t, _)) => t,
+        Err(e) => {
+            // never replace a file that could not be read: every other setting would be lost
+            log(&format!("ens-fg.ini cannot be read ({e}): {key}={value} not saved"));
+            return;
+        }
+    };
     let mut found = false;
     let mut out: Vec<String> = txt
         .lines()
@@ -920,6 +1039,8 @@ fn pre_present() {
             overlay::on_frame(shown);
         }
         // automatic gating: FG only while the game evaluates DLSS every frame
+        let miss = diag::take_miss();
+        let miss = (fr.evals_this_frame == 0).then_some(miss);
         if fr.evals_this_frame > 0 {
             fr.eval_streak = fr.eval_streak.saturating_add(1);
         } else {
@@ -928,23 +1049,35 @@ fn pre_present() {
         if fr.resume_wait > 0 {
             fr.resume_wait -= 1;
         }
-        let want = effective_frames();
+        if fr.resume_wait == 0 {
+            fr.status_wait = None;
+        }
+        let miss = miss.or_else(|| fr.status_wait.map(diag::Miss::Status));
+        // switched on just now: a few frames for the hud-less image, which is not made while it is off
+        let backend = effective_backend();
+        if backend != 0 && fr.seen_backend == 0 {
+            fr.resume_wait = fr.resume_wait.max(3);
+        }
+        fr.seen_backend = backend;
+        // too many errors during this very present: it must not be switched on again
+        let want = if fr.dead { 0 } else { effective_frames() };
         // never while the FidelityFX swap-chain is still the game's (switching FSR -> DLSS):
         // Streamline does not present it, and the re-create right after switches DLSS-G off again
         let ready = fr.eval_streak >= 3 && fr.resume_wait == 0 && fr.tags_set > 0 && !fsr::active();
         let should = if ready { want } else { 0 };
         // FSR FG: same gating (inputs every frame, not right after a swap-chain re-creation)
-        fsr::set_generate(effective_backend() == 2 && fsr::active() && fr.eval_streak >= 3 && fr.resume_wait == 0);
-        if should != fr.cur_frames {
-            if should == 0 && want > 0 && fr.cur_frames > 0 {
-                log(&format!("FG: auto-off (input streak {}, swap-chain wait {})", fr.eval_streak, fr.resume_wait));
+        let fsr_on = effective_backend() == 2 && fsr::active() && fr.eval_streak >= 3 && fr.resume_wait == 0;
+        fsr::set_generate(fsr_on);
+        diag::state(should > 0 || fsr_on, !fr.dead && (want > 0 || (backend == 2 && fsr::active())), miss.as_ref(), fr.resume_wait, (backend != 2).then_some(fr.kept));
+        if let Some((frames, keep)) = mode_change(fr.cur_frames, fr.kept, want, should) {
+            if frames > 0 || fr.n >= fr.off_retry_at {
+                set_mode_raw(fr, frames, keep);
             }
-            set_mode_raw(fr, should);
         }
         // menu detection needs the UI buffer: the flags follow whether it is tagged
-        if fr.cur_frames > 0 && wanted_flags(fr) != fr.sent_flags {
+        if fr.cur_frames > 0 && wanted_flags(fr, fr.cur_frames) != fr.sent_flags {
             let n = fr.cur_frames;
-            set_mode_raw(fr, n);
+            set_mode_raw(fr, n, true);
         }
         // DLSS-G guide: a status other than OK (or a swap-chain below its minimum size) means
         // DLSS-G must be off. Checked every 60 frames once it has run 30 frames; off for 600.
@@ -958,8 +1091,9 @@ fn pre_present() {
                         fr.status_errors
                     ));
                 }
-                set_mode_raw(fr, 0);
+                set_mode_raw(fr, 0, false);
                 fr.resume_wait = 600;
+                fr.status_wait = Some(status);
             }
         }
         if fr.cur_frames > 0 && fr.state_check_in > 0 {
@@ -976,6 +1110,7 @@ fn pre_present() {
 }
 
 fn post_present() {
+    let _ = catch_unwind(diag::list_mods_later);
     hud::on_present();
     // are our game hooks still reached? (another mod may hook the same calls later)
     let _ = catch_unwind(crate::patch::watch);
@@ -991,7 +1126,9 @@ fn post_present() {
         reflex::sync(s);
         if let Some(f) = s.sleep.filter(|_| reflex::mod_drives()) {
             // SAFETY: valid token; documented signature.
+            let t = std::time::Instant::now();
             let r = in_sl(|| unsafe { f(fr.token) });
+            diag::note_sleep(t.elapsed());
             if r != 0 && fr.n < 5 {
                 log(&format!("FG: slReflexSleep -> {r}"));
             }
@@ -1083,29 +1220,6 @@ fn transpose(m: &M) -> M {
         }
     }
     r
-}
-
-/// Camera from a transform block (pos i64x3 @0, quat @0x18; the camera-build `xf` or
-/// view+0x38) and the camera control object (projection).
-pub fn read_cam_parts(xf: usize, ctrl: usize) -> Option<Cam> {
-    let mut b = [0u8; 0x28];
-    let mut c = [0u8; 16];
-    if xf == 0 || ctrl == 0 || !safe_read(xf, &mut b) || !safe_read(ctrl + 0x20b8, &mut c) {
-        return None;
-    }
-    let i = |o: usize| i64::from_le_bytes(b[o..o + 8].try_into().unwrap_or_default());
-    let f = |s: &[u8], o: usize| f32::from_le_bytes(s[o..o + 4].try_into().unwrap_or_default());
-    let cam = Cam { pos: [i(0), i(8), i(16)], q: [f(&b, 0x18), f(&b, 0x1c), f(&b, 0x20), f(&b, 0x24)], aspect: f(&c, 0), near: f(&c, 4), far: f(&c, 8), fov: f(&c, 12) };
-    let qn: f32 = cam.q.iter().map(|v| v * v).sum();
-    let sane = (qn - 1.0).abs() < 0.05
-        && cam.aspect > 0.2
-        && cam.aspect < 8.0
-        && cam.near > 1e-4
-        && cam.near < 10.0
-        && cam.fov > 0.1
-        && cam.fov < 3.0
-        && cam.far > cam.near;
-    sane.then_some(cam)
 }
 
 fn build_constants(cur: &Cam, prev: &Cam, jitter: [f32; 2], mvs: [f32; 2], reset: bool) -> Option<Constants> {
@@ -1251,7 +1365,9 @@ pub fn wrap(name: &str, r: Pfn) -> Pfn {
     if slot == W_PRESENT {
         ACTIVE.store(true, SeqCst);
     }
-    log(&format!("FG: wrapping {name} (Streamline fn {r:#x})"));
+    if verbose() {
+        log(&format!("FG: wrapping {name} (Streamline fn {r:#x})"));
+    }
     w
 }
 
@@ -1275,12 +1391,16 @@ fn shutdown_streamline(dev: usize) {
         log("FG: slShutdown not found");
         return;
     }
+    diag::summary();
     // held across the call so no other thread is inside a Streamline function meanwhile
-    let _frame = FRAME.lock();
+    let frame = FRAME.lock();
     if SL_DOWN.swap(true, SeqCst) {
         return;
     }
     ACTIVE.store(false, SeqCst);
+    if frame.as_ref().is_ok_and(|g| g.as_ref().is_some_and(|fr| fr.loaded)) {
+        log("FG: DLSS-G is still loaded at shutdown");
+    }
     log("FG: the game destroys its device: shutting Streamline down first");
     // SAFETY: documented sl.interposer export, sl::Result slShutdown().
     let r = in_sl(|| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(f)() });
@@ -1334,8 +1454,11 @@ unsafe extern "system" fn w_present(queue: usize, info: *const c_void) -> i32 {
         // SAFETY: Streamline's vkQueuePresentKHR, original arguments.
         return unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void) -> i32>(orig(W_PRESENT))(queue, info) };
     }
+    let begin = std::time::Instant::now();
     let _ = catch_unwind(pre_present);
     let _ = catch_unwind(|| fsr::note_present_queue(queue));
+    let call = std::time::Instant::now();
+    let mut through_sl = false;
     let r = if is_dead(sc) {
         note_dead_use("vkQueuePresentKHR", sc);
         VK_ERROR_OUT_OF_DATE_KHR
@@ -1349,11 +1472,17 @@ unsafe extern "system" fn w_present(queue: usize, info: *const c_void) -> i32 {
             }
         }
     } else {
+        through_sl = true;
         // SAFETY: Streamline's vkQueuePresentKHR (non-zero: stored before the wrapper is handed out).
         unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void) -> i32>(orig(W_PRESENT))(queue, info) }
     };
+    let called = std::time::Instant::now();
+    if through_sl && (r == 0 || r == VK_SUBOPTIMAL_KHR) {
+        let _ = catch_unwind(note_streamline_present);
+    }
     let _ = catch_unwind(post_present);
     note_window_change("vkQueuePresentKHR", r);
+    let _ = catch_unwind(|| diag::frame_end(begin, call, called));
     r
 }
 
@@ -1597,6 +1726,10 @@ fn flush_deferred(why: &str) {
 }
 
 unsafe extern "system" fn w_destroy_surface(instance: usize, surface: u64, alloc: *const c_void) {
+    // the game is quitting: the last moment at which everything DLSS-G needs still exists
+    if realsc::is_game_surface(surface) {
+        let _ = catch_unwind(|| release_dlssg("the game destroys the window surface"));
+    }
     // a swap-chain must be destroyed before its surface
     let _ = catch_unwind(|| flush_deferred("the game destroys the window surface"));
     let _ = catch_unwind(|| fsr::flush_retired("the game destroys the window surface"));
@@ -1660,6 +1793,9 @@ unsafe extern "system" fn w_get_queue2(dev: usize, info: *const c_void, out: *mu
 
 /// Present-wait: the FidelityFX swap-chain paces its own presents (and has no present ids).
 unsafe extern "system" fn w_wait_present2(dev: usize, sc: u64, info: *const c_void) -> i32 {
+    if is_dead(sc) {
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
     if fsr::owns(sc) {
         return 0;
     }
@@ -1668,6 +1804,9 @@ unsafe extern "system" fn w_wait_present2(dev: usize, sc: u64, info: *const c_vo
     unsafe { std::mem::transmute::<usize, F>(orig(W_WAIT_PRESENT2))(dev, sc, info) }
 }
 unsafe extern "system" fn w_wait_present(dev: usize, sc: u64, id: u64, timeout: u64) -> i32 {
+    if is_dead(sc) {
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
     if fsr::owns(sc) {
         return 0;
     }
@@ -1684,7 +1823,7 @@ unsafe extern "system" fn w_set_hdr(dev: usize, n: u32, scs: *const u64, metas: 
         // VkHdrMetadataEXT is 0x40 bytes
         let meta = (metas as usize + i * 0x40) as *const u8;
         let _ = catch_unwind(|| fsr::remember_hdr(meta as *const c_void));
-        if catch_unwind(|| fsr::set_hdr(dev, sc, meta as *const c_void)).unwrap_or(false) {
+        if catch_unwind(|| fsr::set_hdr(dev, sc, meta as *const c_void)).unwrap_or(false) || is_dead(sc) {
             continue;
         }
         // SAFETY: Streamline's vkSetHdrMetadataEXT with one of the game's own entries.
@@ -1809,13 +1948,15 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     // DLSS-G guide: frame generation must be off while the swap-chain is re-created
     let _ = catch_unwind(|| {
         with_frame(|fr, _| {
-            if fr.cur_frames > 0 {
+            if fr.cur_frames > 0 || fr.kept {
                 log("FG: swap-chain re-created -> FG off for a moment");
-                set_mode_raw(fr, 0);
+                set_mode_raw(fr, 0, false);
             }
             fr.resume_wait = 30;
+            fr.status_wait = None;
         })
     });
+    let _ = catch_unwind(diag::new_swapchain);
     type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
     // SAFETY: Streamline's vkCreateSwapchainKHR, original arguments.
     let _ = catch_unwind(|| {
@@ -1894,6 +2035,11 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             }
             if let Some(v) = gpu::Vk::get() {
                 gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
+            }
+            // no present reaches Streamline while FidelityFX has the window: DLSS-G would stay
+            // loaded all that time
+            if want_ffx {
+                let _ = catch_unwind(|| release_dlssg("switch to FSR FG"));
             }
             // the Streamline swap-chain that holds the window: the one the game names, else the
             // one it destroyed just before (held back, see "deferred destroy")
@@ -2136,6 +2282,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
         let h = unsafe { out.read_unaligned() };
         let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
         dead_forget(h);
+        reflex::new_swapchain();
         if let Ok(mut g) = LIVE_SC.lock() {
             if h != 0 && !g.contains(&h) {
                 g.push(h);
@@ -2288,7 +2435,13 @@ pub(crate) fn forget_texture(handle: u64) {
     }
     let _ = catch_unwind(|| {
         if let Ok(mut q) = QUEUE.lock() {
+            let n = q.len();
             q.retain(|i| ![i.depth.img, i.depth.view, i.mv.img, i.mv.view].contains(&handle));
+            let dropped = q.len() < n;
+            drop(q);
+            if dropped {
+                diag::miss(diag::Miss::Dropped);
+            }
         }
         fsr::forget_texture(handle);
     });
@@ -2317,14 +2470,26 @@ fn tracked_layout(slot: usize, img: u64) -> u32 {
     }
 }
 
+/// Remembers the frame's camera; true = it jumped since the last one.
+fn camera_cut(fr: &mut Frame, cam: &Cam) -> bool {
+    let old = fr.last_cam.replace(*cam);
+    let cut = old.filter(|o| camera::is_cut(o, cam));
+    if let Some(o) = &cut {
+        diag::cut(o, cam);
+    }
+    cut.is_some()
+}
+
 /// FSR FG: this frame's inputs go to fsr.rs (used at present) instead of Streamline.
 fn fsr_stash(fr: &mut Frame, inp: &Inputs) {
-    if inp.cam.is_some() {
+    let mut inp = *inp;
+    if let Some(c) = &inp.cam {
         fr.evals_this_frame += 1;
+        inp.reset |= camera_cut(fr, c);
     }
     let depth_fmt = IMAGES.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&inp.depth.img).map(|i| i.format))).unwrap_or(0);
     let (dl, ml) = (tracked_layout(0, inp.depth.img), tracked_layout(1, inp.mv.img));
-    fsr::stash(*inp, depth_fmt, dl, ml);
+    fsr::stash(inp, depth_fmt, dl, ml);
 }
 
 fn make_resource(slot: usize, t: &Tex, default_usage: u32) -> Resource {
@@ -2365,10 +2530,6 @@ fn make_resource(slot: usize, t: &Tex, default_usage: u32) -> Resource {
 fn submit(fr: &mut Frame, s: &Sl, inp: &Inputs, cmd: usize, src: &str) {
     fr.evals_this_frame += 1;
     let Some(now) = inp.cam else {
-        if fr.eval_logged < 3 {
-            fr.eval_logged += 1;
-            log(&format!("FG: {src}: no usable camera -> no constants this frame"));
-        }
         fr.evals_this_frame = 0; // keeps FG gated off
         return;
     };
@@ -2380,11 +2541,16 @@ fn submit(fr: &mut Frame, s: &Sl, inp: &Inputs, cmd: usize, src: &str) {
         fr.last_rw = rw;
         fr.last_rh = rh;
     }
-    let prev = fr.prev_cam.unwrap_or(cur);
-    let reset = inp.reset || resized || fr.prev_cam.is_none();
+    let cut = camera_cut(fr, &cur);
+    let prev = fr.prev_cam.filter(|_| !cut).unwrap_or(cur);
+    // while DLSS-G is off: the first frame after a menu must not be blended with the one before it
+    let reset = inp.reset || cut || resized || fr.prev_cam.is_none() || fr.cur_frames == 0;
     fr.prev_cam = Some(cur);
     let Some(c) = build_constants(&cur, &prev, inp.jitter, inp.mvs, reset) else {
-        note_err(fr, "constants (singular matrix)", -1);
+        // like a missing camera; the next frame must not be compared with this one
+        fr.prev_cam = None;
+        fr.evals_this_frame = 0;
+        diag::miss(diag::Miss::Matrix);
         return;
     };
     // SAFETY: documented signature; constants live on our stack for the call (SL copies them).
@@ -2464,4 +2630,32 @@ pub fn selftest() -> bool {
     log(&format!("SELFTEST fg: identity={ident} moved ndc_x={ndc_x:.5} expect={expect:.5} w={:.4} -> {ok_move}", pr[3]));
     let hud = hud::selftest();
     ident && ok_move && hud
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_pauses_and_settings_release() {
+        // on; menu opens (still wanted): paused; menu closes: on again
+        assert_eq!(mode_change(0, false, 1, 1), Some((1, true)));
+        assert_eq!(mode_change(1, false, 1, 0), Some((0, true)));
+        assert_eq!(mode_change(0, true, 1, 0), None);
+        assert_eq!(mode_change(0, true, 1, 1), Some((1, true)));
+        // switched off while running / while paused: released, once
+        assert_eq!(mode_change(1, false, 0, 0), Some((0, false)));
+        assert_eq!(mode_change(0, true, 0, 0), Some((0, false)));
+        assert_eq!(mode_change(0, false, 0, 0), None);
+        // another multiplier while running; nothing to do while it stays
+        assert_eq!(mode_change(1, false, 3, 3), Some((3, true)));
+        assert_eq!(mode_change(3, false, 3, 3), None);
+    }
+
+    #[test]
+    fn retain_flag() {
+        assert_eq!(option_flags(false, true), 8);
+        assert_eq!(option_flags(true, true), 24);
+        assert_eq!(option_flags(false, false), 0);
+    }
 }

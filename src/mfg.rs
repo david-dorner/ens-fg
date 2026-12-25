@@ -288,9 +288,13 @@ fn mark(on: bool) {
         let _ = if on { std::fs::write(marker(), "DLSS FG is being switched on with MFG-Unlocker\r\n") } else { std::fs::remove_file(marker()) };
     }
 }
+/// This many generated frames still have to be seen working (with the companion only).
+pub fn unverified(generated_frames: u32) -> bool {
+    generated_frames > 0 && route().is_some() && generated_frames + 1 > VERIFIED.load(Acquire)
+}
 /// Right before Streamline gets options with generated frames.
 pub fn before_options(generated_frames: u32) {
-    if generated_frames > 0 && route().is_some() && generated_frames + 1 > VERIFIED.load(Acquire) {
+    if unverified(generated_frames) {
         mark(true);
     }
 }
@@ -450,7 +454,15 @@ pub fn checking() -> bool {
 /// count, unless this multiplier (or a higher one) was already seen working.
 pub fn options_accepted(generated_frames: u32) {
     let expected = generated_frames.saturating_add(1).max(2);
-    if route().is_none() || expected <= VERIFIED.load(Acquire) || (checking() && PROBE_EXPECTED.load(Relaxed) == expected) {
+    if route().is_none() {
+        return;
+    }
+    if expected <= VERIFIED.load(Acquire) {
+        // back to a mode that is known to work: a check of a higher one must not go on counting
+        options_off();
+        return;
+    }
+    if checking() && PROBE_EXPECTED.load(Relaxed) == expected {
         return;
     }
     PROBE_EXPECTED.store(expected, Relaxed);

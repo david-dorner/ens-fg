@@ -1,6 +1,16 @@
 # Changelog for the Nexus Mods page: one section per version, one line per entry, plain text.
 # .github/workflows/nexus.yml uploads the section of the released version.
 
+## 1.2.4
+Fixed: with DLSS FG on, the game froze for a moment when closing the map in your base with The Worst Map Mod installed.
+Frames before and after a camera jump are no longer blended (DLSS FG and FSR FG).
+Fixed: Reflex did not stay on after changing the resolution, VSync, HDR or frame generation type.
+Fixed: DLSS FG Unlocker could get limited to 2x when going quickly from 3x or higher back to 2x.
+Fixed: DLSS Preset "Auto" picked the RTX 20 / 30 preset on RTX 40 / 50 cards when DLSS FG was not available.
+Fixed: FSR FG stuttered again and again when video memory was full.
+Fixed: ens-fg.ini saved in another text encoding was ignored.
+ens-fg.log now explains more (why frame generation paused, long frames, other mods in the game) and no longer contains your Windows user name.
+
 ## 1.2.3
 New (experimental): "DLSS FG Unlocker" switch in Settings > Graphics for GeForce RTX 20, 30 and 40 cards. Off by default, no restart needed.
 RTX 20 / 30: unlocks DLSS Frame Generation, 2x to 6x.

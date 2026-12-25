@@ -130,10 +130,43 @@ static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 fn log(s: &str) {
     if let Ok(mut g) = LOG.lock() {
         if let Some(f) = g.as_mut() {
-            let _ = writeln!(f, "[{:>10}] {s}", ms_since_start());
+            let _ = writeln!(f, "[{:>10}] {}", ms_since_start(), hide_user(s));
             let _ = f.flush();
         }
     }
+}
+/// `s` without the Windows user name: players post their logs in public.
+fn hide_user(s: &str) -> std::borrow::Cow<'_, str> {
+    static HOME: OnceLock<String> = OnceLock::new();
+    hide_dir(s, HOME.get_or_init(|| std::env::var("USERPROFILE").unwrap_or_default().to_ascii_lowercase()))
+}
+/// `s` with the folder `home` (ASCII lower case, also written with double backslashes) as
+/// %USERPROFILE%.
+fn hide_dir<'a>(s: &'a str, home: &str) -> std::borrow::Cow<'a, str> {
+    if home.len() < 4 || !s.contains('\\') {
+        return s.into();
+    }
+    let mut out = std::borrow::Cow::Borrowed(s);
+    for h in [home.replace('\\', "\\\\"), home.to_string()] {
+        let mut from = 0;
+        // ASCII lower case keeps every byte offset
+        while let Some(i) = out.to_ascii_lowercase().get(from..).and_then(|t| t.find(&h)).map(|i| i + from) {
+            let end = i + h.len();
+            // C:\Users\Ann is not a part of C:\Users\Anna
+            if out[end..].chars().next().is_some_and(|c| c.is_alphanumeric()) {
+                from = end;
+                continue;
+            }
+            out.to_mut().replace_range(i..end, "%USERPROFILE%");
+            from = i;
+        }
+    }
+    out
+}
+/// `verbose=1`
+static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn verbose() -> bool {
+    VERBOSE.load(std::sync::atomic::Ordering::Relaxed)
 }
 fn ms_since_start() -> u128 {
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
@@ -229,7 +262,12 @@ fn dirs() -> &'static (PathBuf, PathBuf) {
         // never create the folder: if the user deleted it, the mod is uninstalled
         if let Ok(mut g) = LOG.lock() {
             if g.is_none() && fg.is_dir() {
-                *g = std::fs::OpenOptions::new().create(true).append(true).open(fg.join("ens-fg.log")).ok();
+                let p = fg.join("ens-fg.log");
+                // over 2 MB: a new file, the old one is kept once
+                if std::fs::metadata(&p).is_ok_and(|m| m.len() > 2 << 20) {
+                    let _ = std::fs::rename(&p, fg.join("ens-fg.old.log"));
+                }
+                *g = std::fs::OpenOptions::new().create(true).append(true).open(p).ok();
             }
         }
         (game, fg)
@@ -294,9 +332,37 @@ const INI_KEYS: [(&str, &str, &str); 18] = [
 pub(crate) fn ini_comment(key: &str) -> &'static str {
     INI_KEYS.iter().find(|(k, _, _)| *k == key).map_or("", |(_, _, c)| c)
 }
+/// The ini as text ("" if there is none yet), whatever encoding an editor saved it in; true = the
+/// file is UTF-16, so nothing may be appended to it as it is. Err = it exists but cannot be read.
+pub(crate) fn read_ini(p: &Path) -> std::io::Result<(String, bool)> {
+    match std::fs::read(p) {
+        Ok(b) => Ok(decode_ini(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), false)),
+        Err(e) => Err(e),
+    }
+}
+fn decode_ini(b: Vec<u8>) -> (String, bool) {
+    let utf16 = |f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b[2..].chunks_exact(2).map(|c| f([c[0], c[1]])).collect::<Vec<_>>());
+    if b.starts_with(&[0xff, 0xfe]) {
+        return (utf16(u16::from_le_bytes), true);
+    }
+    if b.starts_with(&[0xfe, 0xff]) {
+        return (utf16(u16::from_be_bytes), true);
+    }
+    // not UTF-8: an ANSI file, one character per byte
+    let t = String::from_utf8(b).unwrap_or_else(|e| e.into_bytes().iter().map(|&c| c as char).collect());
+    (t.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(t), false)
+}
+
 fn read_cfg(fg: &Path) -> Cfg {
     let p = fg.join("ens-fg.ini");
-    let mut txt = std::fs::read_to_string(&p).unwrap_or_default();
+    let (mut txt, utf16, readable) = match read_ini(&p) {
+        Ok((t, u)) => (t, u, true),
+        Err(e) => {
+            log(&format!("ens-fg.ini cannot be read ({e}): default settings for this session, file left as it is"));
+            (String::new(), false, false)
+        }
+    };
     let has = |t: &str, k: &str| t.lines().filter_map(|l| l.split_once('=')).any(|(a, _)| a.trim() == k);
     let mut add = String::new();
     if txt.is_empty() {
@@ -319,8 +385,15 @@ fn read_cfg(fg: &Path) -> Cfg {
         }
     }
     if !add.is_empty() {
-        let _ = std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| f.write_all(add.as_bytes()));
+        if !txt.is_empty() && !txt.ends_with('\n') {
+            add.insert_str(0, "\r\n");
+        }
         txt.push_str(&add);
+        if utf16 {
+            let _ = std::fs::write(&p, &txt); // whole file, now UTF-8
+        } else if readable {
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| f.write_all(add.as_bytes()));
+        }
     }
     let _ = fg::CFG.set(fg::read_fg_cfg(&txt));
     fg::overlay::init(fg::CFG.get().map(|c| c.overlay).unwrap_or(false));
@@ -408,7 +481,9 @@ extern "C" fn sl_log(ty: u32, msg: *const c_char) {
             }
             Err(_) => 1,
         };
-        if n <= 5 {
+        // DLSS-G going on and off is what shows a pause: more of it
+        let max = if s.contains("DLSS-G interpolation state changed") { 200 } else { 5 };
+        if n <= max {
             log(&format!("SL[{t}] {}", s.trim_end()));
         } else if n % 1000 == 0 {
             log(&format!("SL[{t}] (repeated {n}x) {}", s.trim_end()));
@@ -440,15 +515,16 @@ fn sync_game_ngx_dlls(game: &Path, fg: &Path) {
         let stamp = format!("{name} {} {}", meta.len(), meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0));
         let known = before.lines().find(|l| l.starts_with(&format!("{name} ")));
         let changed = known.is_some_and(|l| l.trim() != stamp);
-        after.push_str(&stamp);
-        after.push_str("\r\n");
         let dst = fg.join(name);
         let (gv, ov) = (dlss::file_version(&src), dlss::file_version(&dst));
+        // a change that could not be taken over (file in use, disk full) is seen again next time
+        let mut record_as = if changed && gv.is_none() { known.unwrap_or(&stamp).trim() } else { &stamp };
         let fmt = |v: Option<(u32, u32, u32, u32)>| v.map(|v| format!("{}.{}.{}.{}", v.0, v.1, v.2, v.3)).unwrap_or_else(|| "none".into());
         if changed && gv.is_some() && gv != ov {
             log(&format!("{name}: the game's copy changed since the last start (DLSS Swapper or a game update?) -> using it ({}) instead of ours ({})", fmt(gv), fmt(ov)));
         } else if dst.exists() && (gv.is_none() || gv <= ov) {
             log(&format!("{name}: using ours ({}), game has {}", fmt(ov), fmt(gv)));
+            after.push_str(&format!("{record_as}\r\n"));
             continue;
         }
         let tmp = fg.join(format!("{name}.tmp"));
@@ -457,8 +533,12 @@ fn sync_game_ngx_dlls(game: &Path, fg: &Path) {
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 log(&format!("{name}: copy into the mod folder failed ({e})"));
+                if changed {
+                    record_as = known.unwrap_or(&stamp).trim();
+                }
             }
         }
+        after.push_str(&format!("{record_as}\r\n"));
     }
     if after != before {
         let _ = std::fs::write(&record, after);
@@ -549,6 +629,8 @@ fn state() -> &'static State {
                 return State { sl_gipa: 0, sl_gdpa: 0 };
             }
             let mut cfg = read_cfg(fg);
+            VERBOSE.store(cfg.verbose, std::sync::atomic::Ordering::Relaxed);
+            let _ = catch_unwind(|| fg::diag::list_mods(fg));
             if !cfg.enabled {
                 log("enabled=0 -> pass-through");
                 return State { sl_gipa: 0, sl_gdpa: 0 };
@@ -636,7 +718,11 @@ fn note_resolution(kind: &str, name: *const c_char, r: Pfn) {
         return;
     }
     let module = if r == 0 { "NULL".into() } else { module_of(r).map(|(_, p)| p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()).unwrap_or_else(|| "?".into()) };
-    log(&format!("{kind} {n} -> {r:#x} [{module}]"));
+    // the usual ones only with verbose=1; anything else served by another DLL is worth knowing
+    let usual = ["NULL", "sl.interposer.dll", "vulkan-1.dll", "nvoglv64.dll", "amdvlk64.dll", "igvk64.dll"].iter().any(|u| module.eq_ignore_ascii_case(u));
+    if verbose() || !usual {
+        log(&format!("{kind} {n} -> {r:#x} [{module}]"));
+    }
 }
 
 fn sys_gipa(instance: usize, name: *const c_char) -> Pfn {
@@ -1121,4 +1207,32 @@ pub extern "C" fn ens_fg_selftest() -> i32 {
         if p != 0 && rc == 0 && moved && ok_names && untouched && fg_ok && co_ok { 0 } else { 1 }
     });
     r.unwrap_or(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_name_hidden() {
+        let h = r"c:\users\ann";
+        assert_eq!(hide_dir(r"at C:\Users\Ann\x and c:\users\ann", h), r"at %USERPROFILE%\x and %USERPROFILE%");
+        assert_eq!(hide_dir(r#""C:\\Users\\Ann\\x""#, h), r#""%USERPROFILE%\\x""#);
+        assert_eq!(hide_dir(r"C:\Users\Anna\x", h), r"C:\Users\Anna\x");
+        assert_eq!(hide_dir(r"C:\x", ""), r"C:\x");
+    }
+
+    #[test]
+    fn ini_encodings() {
+        let text = "# f\u{fc}r mich\r\nenabled=0\r\n";
+        let ansi: Vec<u8> = text.chars().map(|c| c as u8).collect();
+        let le: Vec<u8> = [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let be: Vec<u8> = [0xfe, 0xff].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!(decode_ini(text.into()), (text.into(), false));
+        assert_eq!(decode_ini(format!("\u{feff}{text}").into()), (text.into(), false));
+        assert_eq!(decode_ini(ansi), (text.into(), false));
+        assert_eq!(decode_ini(le), (text.into(), true));
+        assert_eq!(decode_ini(be), (text.into(), true));
+        assert_eq!(decode_ini(vec![]), (String::new(), false));
+    }
 }

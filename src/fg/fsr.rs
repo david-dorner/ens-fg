@@ -1193,9 +1193,16 @@ fn gpu_for(v: &Vk, family: u32) -> Option<std::sync::MutexGuard<'static, Option<
         if g.is_some() {
             return None; // family changed: never expected (note_present_queue fails FSR first)
         }
-        let pipe = gpu::compute_pipeline(v, "FSR motion vectors", MV_SPV, &[gpu::DT_COMBINED, gpu::DT_STORAGE_IMAGE], 0, 8)?;
-        let sampler = gpu::make_sampler(v)?;
-        let ring = gpu::make_ring(v, family, 8)?;
+        let made = || {
+            let pipe = gpu::compute_pipeline(v, "FSR motion vectors", MV_SPV, &[gpu::DT_COMBINED, gpu::DT_STORAGE_IMAGE], 0, 8)?;
+            let sampler = gpu::make_sampler(v)?;
+            Some((pipe, sampler, gpu::make_ring(v, family, 8)?))
+        };
+        let Some((pipe, sampler, ring)) = made() else {
+            // not tried again every frame: each try would build (and lose) the first parts again
+            fail("its GPU objects cannot be created");
+            return None;
+        };
         *g = Some(Gpu { pipe, sampler, ring, family, mv: gpu::Img::default() });
     }
     Some(g)
@@ -1227,6 +1234,13 @@ fn prepare(f: &Ffx, c: &Chain, queue: usize, family: u32, fi: &FrameInput, wait:
         126 => (SF_R32_FLOAT, USAGE_DEPTH), // D32_SFLOAT
         _ => return None,
     };
+    // the motion-vector image could not be created (video memory full): retried every 600 frames
+    static MV_RETRY_AT: AtomicU64 = AtomicU64::new(0);
+    static MV_FAILS: AtomicU32 = AtomicU32::new(0);
+    let frame_no = super::hud::FRAME_NO.load(Relaxed);
+    if frame_no < MV_RETRY_AT.load(Relaxed) {
+        return None;
+    }
     let mut g = gpu_for(v, family)?;
     let gp = g.as_mut()?;
     let (mw, mh) = (inp.mv.w, inp.mv.h);
@@ -1239,7 +1253,16 @@ fn prepare(f: &Ffx, c: &Chain, queue: usize, family: u32, fi: &FrameInput, wait:
             gpu::free_image(v, gp.mv);
             gp.mv = gpu::Img::default();
         }
-        gp.mv = gpu::make_image(v, mw, mh, 83, 0x08 | 0x04)?; // R16G16_SFLOAT, STORAGE | SAMPLED
+        // R16G16_SFLOAT, STORAGE | SAMPLED
+        let Some(mv) = gpu::make_image(v, mw, mh, 83, 0x08 | 0x04) else {
+            MV_RETRY_AT.store(frame_no + 600, Relaxed);
+            if MV_FAILS.fetch_add(1, Relaxed) + 1 >= 3 {
+                fail("its motion-vector image cannot be created");
+            }
+            return None;
+        };
+        gp.mv = mv;
+        MV_FAILS.store(0, Relaxed);
         log(&format!("FSR: motion-vector image {mw}x{mh} R16G16_SFLOAT created"));
     }
     let (i, cmd) = gp.ring.begin(v)?;

@@ -14,14 +14,17 @@
 //! Every hook calls the original first or last and returns its result; our part runs inside
 //! catch_unwind and reads game memory only through safe_read.
 use super::*;
+use crate::fg::{camera, diag::Miss};
 use crate::layout::Layout;
 use crate::patch::{self, Hook};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 /// offsets of the running game build (set before any hook is installed)
 static LAYOUT: OnceLock<&'static Layout> = OnceLock::new();
 pub static LAST_XF: AtomicUsize = AtomicUsize::new(0);
 pub static LAST_CTRL: AtomicUsize = AtomicUsize::new(0);
+/// frame in which the camera hook last ran
+static CAM_FRAME: AtomicU64 = AtomicU64::new(0);
 /// true once the camera + upscaler-input hooks are live (frame generation has inputs)
 pub static STANDALONE: AtomicBool = AtomicBool::new(false);
 pub static MENU_OK: AtomicBool = AtomicBool::new(false);
@@ -48,6 +51,8 @@ pub fn install() {
         let build = patch::detect(base, size);
         let l = build.layout;
         let _ = LAYOUT.set(l);
+        let exe = module_of(base).map(|(_, p)| fg::diag::dll_text(&p)).unwrap_or_default();
+        log(&format!("GAME: {exe}, timestamp {:#x}, image size {size:#x}", patch::timestamp(base)));
         log(&if build.exact {
             format!("GAME HOOKS: known game build ({}): using researched addresses", l.name)
         } else {
@@ -120,6 +125,7 @@ unsafe extern "system" fn h_cam(xf: usize, ctrl: usize, r8: usize, r9: usize) ->
         patch::PerFrame::leave(&IN_CAM);
         LAST_XF.store(xf, Relaxed);
         LAST_CTRL.store(ctrl, Relaxed);
+        CAM_FRAME.store(fg::diag::frame(), Relaxed);
     }
     r
 }
@@ -150,6 +156,7 @@ fn tex_of(handle_at: usize) -> Option<fg::Tex> {
 fn capture(u: usize, params: usize) {
     let mut p = [0u8; 0xa0];
     if !safe_read(params, &mut p) {
+        fg::diag::miss(Miss::Params);
         return;
     }
     let f = |o: usize| f32::from_le_bytes(p[o..o + 4].try_into().unwrap_or_default());
@@ -162,12 +169,14 @@ fn capture(u: usize, params: usize) {
     if let (Some(o), Some((w, h))) = (out, sw) {
         if !is_main_view_output(o.w, o.h, w, h) {
             note_view_skip(o.w, o.h, w, h);
+            fg::diag::miss(Miss::OtherView(o.w, o.h, w, h));
             return;
         }
         note_render_scale(o.w, o.h, w, h);
     }
     let (Some(depth), Some(mv)) = (tex_of(params + 0x20), tex_of(params + 0x30)) else {
         fg::note_input_problem("depth / motion-vector textures unreadable at the upscaler hook");
+        fg::diag::miss(Miss::Textures);
         return;
     };
     let jitter = if p[8] != 0 { [f(0), f(4)] } else { [0.0, 0.0] };
@@ -192,21 +201,41 @@ fn capture(u: usize, params: usize) {
             v != 0 && safe_read(v + 0x78, &mut b) && u32::from_le_bytes(b) == fov_copy
         })
         .unwrap_or(0);
-    let view_cam = fg::read_cam_parts(view.wrapping_add(0x38), LAST_CTRL.load(Relaxed));
-    let hook_cam = fg::read_cam_parts(LAST_XF.load(Relaxed), LAST_CTRL.load(Relaxed));
+    let (xf, ctrl) = (LAST_XF.load(Relaxed), LAST_CTRL.load(Relaxed));
+    let (view_proj, ctrl_proj) = (camera::read_view(view), camera::read_ctrl(ctrl));
+    let mut rep = camera::Report {
+        fault: camera::Fault { what: "", value: 0.0 },
+        view,
+        xf,
+        ctrl,
+        view_xf: if view != 0 { camera::read_xf(view.wrapping_add(0x38)) } else { None },
+        hook_xf: camera::read_xf(xf),
+        frame: camera::frame_proj(&p, view_proj, ctrl_proj, out.map(|o| (o.w, o.h))),
+        view_proj,
+        ctrl_proj,
+        hook_age: fg::diag::frame().saturating_sub(CAM_FRAME.load(Relaxed)),
+    };
+    let mut cam = camera::choose(&mut rep);
+    if fg::test_pause() {
+        cam = camera::test_disturb(cam);
+    }
+    if let Err(e) = cam {
+        rep.fault = e;
+        fg::diag::miss(Miss::Camera(rep));
+    }
     static CMP: AtomicU32 = AtomicU32::new(0);
     let k = CMP.fetch_add(1, Relaxed);
     if k < 5 || k % 3000 == 0 {
-        let fmt = |c: &Option<fg::Cam>| c.map(|c| format!("pos=({},{},{}) q=({:.4},{:.4},{:.4},{:.4})", c.pos[0] >> 32, c.pos[1] >> 32, c.pos[2] >> 32, c.q[0], c.q[1], c.q[2], c.q[3])).unwrap_or_else(|| "none".into());
+        let fmt = |c: &Option<camera::Xf>| c.map(|c| format!("pos={} q=({:.4},{:.4},{:.4},{:.4})", camera::pos_text(&c.pos), c.q[0], c.q[1], c.q[2], c.q[3])).unwrap_or_else(|| "none".into());
+        let proj = |p: &Option<camera::Proj>| p.map(|p| format!("fov {} near {} far {} aspect {}", p.fov, p.near, p.far, p.aspect)).unwrap_or_else(|| "none".into());
         log(&format!(
-            "INPUTS #{k}: view={view:#x} frame-view cam {} | camera-hook cam {} | depth {:#x} fmt {} {}x{} | mv {:#x} fmt {} {}x{} | jitter valid={} ({:.3},{:.3}) render {rw}x{rh} output {} reset={reset} tid={}",
-            fmt(&view_cam), fmt(&hook_cam), depth.img, depth.fmt, depth.w, depth.h, mv.img, mv.fmt, mv.w, mv.h, p[8], jitter[0], jitter[1],
+            "INPUTS #{k}: view={view:#x} frame-view cam {} | camera-hook cam {} | projection of the frame [{}], of the control object [{}] | depth {:#x} fmt {} {}x{} | mv {:#x} fmt {} {}x{} | jitter valid={} ({:.3},{:.3}) render {rw}x{rh} output {} reset={reset} tid={}",
+            fmt(&rep.view_xf), fmt(&rep.hook_xf), proj(&rep.frame), proj(&rep.ctrl_proj), depth.img, depth.fmt, depth.w, depth.h, mv.img, mv.fmt, mv.w, mv.h, p[8], jitter[0], jitter[1],
             out.map(|o| format!("{}x{}", o.w, o.h)).unwrap_or_else(|| "?".into()), fg::tid()
         ));
     }
-    let view_ok = view_cam.is_some();
-    let cam = view_cam.or(hook_cam);
-    fg::push_inputs(fg::Inputs { depth, mv, jitter, rw, rh, mvs: [1.0, 1.0], reset, cam, view_cam: view_ok });
+    let view_cam = cam.is_ok_and(|c| c.1);
+    fg::push_inputs(fg::Inputs { depth, mv, jitter, rw, rh, mvs: [1.0, 1.0], reset, cam: cam.ok().map(|c| c.0), view_cam });
 }
 
 /// The main view's upscaler output: same aspect ratio as the swap-chain (within 1.5 %, for

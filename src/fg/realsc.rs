@@ -111,10 +111,13 @@ pub fn note_game_surface(surface: u64) {
         }
     }
 }
+pub fn is_game_surface(surface: u64) -> bool {
+    surface != 0 && GAME_SURFACES.lock().map(|g| g.contains(&surface)).unwrap_or(false)
+}
 /// A create info for one of the game's surfaces.
 fn on_game_surface(ci: *const c_void) -> bool {
     let s = if ci.is_null() { 0 } else { safe_read_u64(ci as usize + 0x18).unwrap_or(0) };
-    s != 0 && GAME_SURFACES.lock().map(|g| g.contains(&s)).unwrap_or(false)
+    is_game_surface(s)
 }
 
 type FnCreate = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;

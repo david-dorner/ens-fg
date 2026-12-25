@@ -137,14 +137,19 @@ pub struct Build {
     pub exact: bool,
 }
 
-/// Exact build by PE header; otherwise the layout whose camera + upscaler-input signatures are
-/// found (newest first), and the newest one if neither matches (then those features stay off).
-pub fn detect(base: usize, size: usize) -> Build {
-    let ts = safe_read_u64(base + 0x3c)
+/// PE TimeDateStamp of the image at `base` (0 = unreadable).
+pub fn timestamp(base: usize) -> u32 {
+    safe_read_u64(base + 0x3c)
         .map(|v| v as u32 as usize)
         .and_then(|lfanew| safe_read_u64(base + lfanew + 8))
         .map(|v| v as u32)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// Exact build by PE header; otherwise the layout whose camera + upscaler-input signatures are
+/// found (newest first), and the newest one if neither matches (then those features stay off).
+pub fn detect(base: usize, size: usize) -> Build {
+    let ts = timestamp(base);
     if let Some(layout) = LAYOUTS.iter().find(|l| l.timestamp == ts && l.size_of_image == size as u32) {
         return Build { base, size, layout, exact: true };
     }
@@ -685,7 +690,7 @@ fn watch_in(base: usize, size: usize) {
             // first look at this target: judge it over the next interval
             e.foreign = cur;
             e.noted = false;
-            log(&format!("HOOK WATCH: {} at {:#x} now calls {cur:#x}: another mod hooked it after us; checking that our hook still runs", e.name, e.site));
+            log(&format!("HOOK WATCH: {} at {:#x} now calls {cur:#x} ({}): another mod hooked it after us; checking that our hook still runs", e.name, e.site, owner(cur)));
             continue;
         }
         let in_exe = (base..base + size).contains(&cur);
@@ -709,7 +714,7 @@ fn watch_in(base: usize, size: usize) {
         if let Some(why) = refuse {
             if !e.noted && rendering {
                 e.noted = true;
-                log(&format!("HOOK WATCH: {} at {:#x} -> {cur:#x}: {why}", e.name, e.site));
+                log(&format!("HOOK WATCH: {} at {:#x} -> {cur:#x} ({}): {why}", e.name, e.site, owner(cur)));
             }
             continue;
         }
@@ -739,6 +744,12 @@ fn watch_in(base: usize, size: usize) {
             }
         }
     }
+}
+
+/// Whose code the jump target `a` leads to, for the log.
+fn owner(a: usize) -> String {
+    let end = follow(a, 0).map_or(a, |(end, _)| end);
+    module_of(end).map(|(_, p)| crate::fg::diag::dll_text(&p)).unwrap_or_else(|| "code outside any DLL".into())
 }
 
 static STUBS: Mutex<Option<(usize, usize)>> = Mutex::new(None); // (page, used)
@@ -863,7 +874,7 @@ fn resolve(base: usize, size: usize, name: &str, expect: usize, cur: usize) -> R
     if ok == 0 || pinned != m {
         return Err(format!("{name}: site already redirected into {} ({path}), which could not be kept loaded; left alone", file.display()));
     }
-    let file_name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let file_name = crate::fg::diag::dll_text(&file);
     Ok((end, expect, Some(format!("chained after another mod's hook ({path}, {file_name})"))))
 }
 
