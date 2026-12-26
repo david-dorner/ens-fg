@@ -60,6 +60,24 @@ pub fn instance() -> usize {
     INSTANCE.load(SeqCst)
 }
 
+/// The game's vkDestroyInstance (0 = not asked for yet)
+static DESTROY_INSTANCE: AtomicUsize = AtomicUsize::new(0);
+/// Wraps the game's vkDestroyInstance so that `instance()` never returns a destroyed instance. The
+/// game creates and destroys one before XeSS and its own device start, and the Vulkan loader ends
+/// the process when it is asked about a destroyed instance (gpu.rs passes it to the loader).
+pub fn wrap_destroy_instance(real: Pfn) -> Pfn {
+    match DESTROY_INSTANCE.compare_exchange(0, real, SeqCst, SeqCst) {
+        Err(cur) if cur != real => real,
+        _ => destroy_instance as *const () as usize,
+    }
+}
+unsafe extern "system" fn destroy_instance(instance: usize, allocator: *const c_void) {
+    let _ = INSTANCE.compare_exchange(instance, 0, SeqCst, SeqCst);
+    type F = unsafe extern "system" fn(usize, *const c_void);
+    // SAFETY: the function stored before this wrapper was handed out, the caller's arguments.
+    unsafe { std::mem::transmute::<Pfn, F>(DESTROY_INSTANCE.load(SeqCst))(instance, allocator) }
+}
+
 /// First bytes of our two asm entry points (lib.rs): `mov r8, [rsp]`.
 const ENTRY: [u8; 4] = [0x4c, 0x8b, 0x04, 0x24];
 fn entry_intact(f: usize) -> bool {

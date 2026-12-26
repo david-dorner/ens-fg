@@ -885,6 +885,9 @@ pub(crate) unsafe fn game_gipa(instance: usize, name: *const c_char) -> Pfn {
         SL_CREATE_DEVICE.store(r, std::sync::atomic::Ordering::SeqCst);
         return create_device_wrapper as *const () as usize;
     }
+    if r != 0 && n == "vkDestroyInstance" {
+        return coexist::wrap_destroy_instance(r);
+    }
     // The game takes vkGetDeviceProcAddr from here and then resolves every device function
     // (present, barriers, ...) through it: hand it our export, which routes back to Streamline
     // (caller = game) and lets fg.rs wrap the few functions it needs.
