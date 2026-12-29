@@ -142,8 +142,44 @@ const VERSION: &str = concat!("EnshroudedFrameGen ", env!("CARGO_PKG_VERSION"), 
 
 // ------------------------------------------------------------------ logging
 static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+/// xefg_debug=0..5 from ens-fg.ini: how much goes into ens-fg.log (5 = everything, the default)
+static LOG_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(5);
+
+/// The lowest xefg_debug level at which this line is written. 0 = errors, 1 = setup, menu changes
+/// and warnings, 2 = statistics, 3 = changes while playing, 4 = frame data, 5 = everything.
+fn line_level(s: &str) -> u8 {
+    let has = |list: &[&str]| list.iter().any(|p| s.contains(p));
+    if s.starts_with("SL[") {
+        return if s.starts_with("SL[ERROR]") { 0 } else if s.starts_with("SL[WARN]") { 4 } else { 5 };
+    }
+    if let Some(rest) = s.strip_prefix("XeFG: XeFG result now ") {
+        // 0 = good, 3 = too few frames yet, -12 = inputs do not match yet
+        return if ["0 ", "3 ", "-12 "].iter().any(|c| rest.starts_with(c)) { 3 } else { 0 };
+    }
+    if has(&[
+        "====", "disabled", "cannot", "failed", "could not", "PANIC", "panic", "FATAL", "does not load", "is lost", "device lost",
+        "XeSS FG is off", "not possible", "broke down", "does not come back", "does not answer", "missing function",
+        "XeLL context -> ", "XeFG context -> ", "connecting XeFG", "creating the XeFG", "getting the XeFG",
+        "tracking limit", "not from the same build",
+    ]) {
+        0
+    } else if has(&["XeFG: status:", "XeFG: per rendered frame", "XeFG: per XeLL frame"]) {
+        2
+    } else if has(&["XeFG: frame data", "XeFG:   View["]) {
+        4
+    } else if has(&["INPUTS: ", "generated images on (", "generated images off (", "no depth / motion data", "without the HUD", "TagFrameResource"]) {
+        3
+    } else if has(&["wrapping ", "gipa "]) {
+        5
+    } else {
+        1
+    }
+}
 
 fn log(s: &str) {
+    if line_level(s) > LOG_LEVEL.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     if let Ok(mut g) = LOG.lock() {
         if let Some(f) = g.as_mut() {
             let _ = writeln!(f, "[{:>10}] {}", ms_since_start(), hide_user(s));
@@ -325,13 +361,15 @@ struct Cfg {
 }
 
 /// Every setting with its comment; missing ones are appended to the ini (new installs get all).
-const INI_KEYS: [(&str, &str, &str); 19] = [
+const INI_KEYS: [(&str, &str, &str); 21] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
     ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards), 3 = XeSS FG (set by the graphics menu / hotkey)"),
     ("fg_mode", "2", "# frame generation multiplier for DLSS FG and XeSS FG: 2..6 = 2x..6x, as far as the graphics card can do it (set by the graphics menu)"),
     ("fsr", "1", "# fsr=0 never offers FSR frame generation (AMD FidelityFX DLLs not loaded)"),
     ("xess", "1", "# xess=0 never offers XeSS frame generation (ensxefg_bridge.dll and Intel's DLLs not loaded)"),
+    ("xefg_ui", "1", "# XeSS FG: 1 = HUD and menus come from the rendered frame (they move at the game's frame rate), 0 = XeSS FG interpolates them (smoother markers, menus may smear); needs a restart"),
+    ("xefg_debug", "5", "# how much ens-fg.log records: 0 = errors only, 1 = setup, menu and warnings, 2 = + statistics, 3 = + changes while playing, 4 = + frame data, 5 = everything"),
     ("fg_hotkey", "79", "# frame generation on/off key, hex virtual-key code (79 = F10)"),
     ("overlay", "0", "# FPS overlay top-left: game fps / shown fps (1 = shown)"),
     ("overlay_hotkey", "78", "# FPS overlay key, hex virtual-key code (78 = F9)"),
@@ -413,6 +451,8 @@ fn read_cfg(fg: &Path) -> Cfg {
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| f.write_all(add.as_bytes()));
         }
     }
+    let level = txt.lines().filter_map(|l| l.split_once('=')).find(|(a, _)| a.trim() == "xefg_debug").and_then(|(_, v)| v.trim().parse::<u8>().ok()).unwrap_or(5);
+    LOG_LEVEL.store(level.min(5), std::sync::atomic::Ordering::Relaxed);
     let _ = fg::CFG.set(fg::read_fg_cfg(&txt));
     fg::overlay::init(fg::CFG.get().map(|c| c.overlay).unwrap_or(false));
     dlss::read_cfg(&txt);
@@ -1234,6 +1274,18 @@ pub extern "C" fn ens_fg_selftest() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn log_levels() {
+        let l = super::line_level;
+        assert_eq!(l("==== x start"), 0);
+        assert_eq!(l("XeFG: XeLL context -> -1"), 0);
+        assert_eq!(l("XeFG: XeFG result now -3 (0 = good), frame 1"), 0);
+        assert_eq!(l("MENU: XeLL Frame Limit -> 60"), 1);
+        assert_eq!(l("XeFG: status: 600 frames from the game"), 2);
+        assert_eq!(l("XeFG: generated images on (rc 0)"), 3);
+        assert_eq!(l("XeFG: frame data 1: jitter"), 4);
+        assert_eq!(l("SL[info] x"), 5);
+    }
     use super::*;
 
     #[test]

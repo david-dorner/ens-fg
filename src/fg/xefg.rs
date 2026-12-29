@@ -23,6 +23,7 @@ struct BridgeInit {
     wanted: unsafe extern "C" fn() -> i32,
     release: unsafe extern "C" fn(usize, u64, *const c_void),
     leave: unsafe extern "C" fn() -> i32,
+    ui_interpolate: u32,
 }
 
 /// EnsxFrame (ensxefg_bridge.h)
@@ -548,6 +549,7 @@ pub fn device_created(physical: usize, device: usize) {
         wanted,
         release,
         leave,
+        ui_interpolate: !crate::fg::xess_ui_composition() as u32,
     };
     // SAFETY: the struct matches EnsxInit and is copied by the bridge.
     unsafe { (b.init)(&info) };

@@ -73,6 +73,9 @@ pub fn xess_mult() -> u32 {
 }
 /// XeLL frame limit in frames shown per second (0 = off), from the menu or ens-fg.ini.
 static REQUESTED_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
+pub fn xess_ui_composition() -> bool {
+    cfg().xess_ui
+}
 pub fn xess_limit() -> u32 {
     match REQUESTED_LIMIT.load(Relaxed) {
         u32::MAX => cfg().xess_limit,

@@ -66,6 +66,7 @@ pub struct FgCfg {
     /// the game's Reflex setting was Off before frame generation switched it On
     pub reflex_was_off: bool,
     pub xess_limit: u32,
+    pub xess_ui: bool,
     pub xess: bool,
     /// FPS overlay shown at start / its toggle key
     pub overlay: bool,
@@ -81,7 +82,7 @@ pub struct FgCfg {
 }
 pub static CFG: OnceLock<FgCfg> = OnceLock::new();
 fn cfg() -> &'static FgCfg {
-    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: Backend::Off, start_mult: 2, dlssg: true, fsr: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess: false, xess_limit: 0, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false, test_cycle: 0, test_toggle: 0 })
+    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: Backend::Off, start_mult: 2, dlssg: true, fsr: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess: false, xess_limit: 0, xess_ui: true, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false, test_cycle: 0, test_toggle: 0 })
 }
 /// `xess=0` in the ini: ensxefg_bridge.dll and Intel's DLLs are not loaded.
 pub fn xess_allowed() -> bool {
@@ -121,6 +122,7 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
         // checked (and reported) by the bridge, which accepts 0 or 20..1000
         xess: b("xess", true),
         xess_limit: get("xefg_limit").and_then(|v| v.parse().ok()).unwrap_or(0),
+        xess_ui: get("xefg_ui").is_none_or(|v| v != "0"),
         overlay: b("overlay", false),
         overlay_hotkey: key("overlay_hotkey", 0x78),
         hud_tags: b("fg_hud_tags", true),

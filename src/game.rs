@@ -434,7 +434,7 @@ fn draw_fg_rows(aa: usize) {
         }
     }
     if fg::effective_backend() == Backend::Xess {
-        let mut limits: Vec<(u32, &'static [u8])> = vec![(0, b"Off"), (40, b"40 FPS"), (60, b"60 FPS"), (72, b"72 FPS"), (90, b"90 FPS"), (110, b"110 FPS"), (120, b"120 FPS"), (144, b"144 FPS"), (165, b"165 FPS"), (180, b"180 FPS"), (240, b"240 FPS"), (360, b"360 FPS")];
+        let mut limits: Vec<(u32, &'static [u8])> = vec![(0, b"Off"), (40, b"40 FPS"), (48, b"48 FPS"), (60, b"60 FPS"), (72, b"72 FPS"), (90, b"90 FPS"), (110, b"110 FPS"), (120, b"120 FPS"), (144, b"144 FPS"), (165, b"165 FPS"), (180, b"180 FPS"), (240, b"240 FPS"), (360, b"360 FPS")];
         let cur = fg::xess_limit();
         if !limits.iter().any(|(v, _)| *v == cur) {
             limits.push((cur, b"Custom (ini)"));

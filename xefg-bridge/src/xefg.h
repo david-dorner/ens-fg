@@ -17,6 +17,8 @@ public:
     static std::shared_ptr<Xefg> create(ID3D12Device* device, uint32_t interpolated, Log log);
     ~Xefg();  // The swap-chain has to be released and the GPU done first.
 
+    void setUiComposition(bool on);  // before init()
+
     // Creates the proxy swap-chain in the window. Only once per object.
     bool init(ID3D12CommandQueue* queue, IDXGIFactory2* factory, HWND hwnd,
               const DXGI_SWAP_CHAIN_DESC1& desc, IDXGISwapChain3** out);

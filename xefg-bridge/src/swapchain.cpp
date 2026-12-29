@@ -138,6 +138,9 @@ void set_current(std::shared_ptr<ensx::Xefg> fg) {
     g_current.swap(fg);
 }
 std::atomic<uint32_t> g_limit{0};  // the frame limit asked for (ensx_set_limit)
+// The queue the game presents on. Only its submits are the frame's graphics work: uploads and
+// other side jobs on other queues must not count as the start of a frame.
+std::atomic<VkQueue> g_gameQueue{VK_NULL_HANDLE};
 
 State& S() {
     static State* s = new State;  // never destroyed: no clean-up when the process ends
@@ -545,6 +548,7 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
         d.Flags = p->flags;
         ensx::unlocker::start(d3d, s.init.log);  // nothing to do unless it was offered
         p->fg = ensx::Xefg::create(d3d, std::min(s.interpolated, s.mostImages), s.init.log);
+        if (p->fg) p->fg->setUiComposition(!s.init.uiInterpolate);
         if (!p->fg || !p->fg->init(queue, factory.Get(), p->child, d, p->chain.ReleaseAndGetAddressOf())) {
             p->chain.Reset();
             return false;
@@ -597,6 +601,8 @@ PFN_vkWaitForPresent2KHR n_waitPresent2;
 PFN_vkDestroyDevice n_destroyDevice;
 PFN_vkCreateImage n_createImage;
 PFN_vkQueueSubmit n_submit;
+PFN_vkQueueSubmit2 n_submit2;
+PFN_vkQueueSubmit2KHR n_submit2khr;
 PFN_vkQueueBindSparse n_bindSparse;
 
 // Without a queue of the mod's own, h_acquire submits to one of the game's, which the game cannot
@@ -612,17 +618,38 @@ VKAPI_ATTR VkResult VKAPI_CALL h_bindSparse(VkQueue queue, uint32_t n, const VkB
     return n_bindSparse(queue, n, infos, fence);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL h_submit(VkQueue queue, uint32_t n, const VkSubmitInfo* infos, VkFence fence) {
-    if (g_state.load() == 2) {
-        std::shared_ptr<ensx::Xefg> fg;
-        {
-            std::lock_guard<std::mutex> l(g_currentMx);
-            fg = g_current;
-        }
-        if (fg) fg->gameSubmit();
+// XeLL: the game's first submit of a frame on its present queue is where the frame's GPU work
+// begins. `seen`: one log line per entry point, to tell which one the game uses.
+void game_submit(VkQueue queue, uint32_t n, std::atomic<bool>& seen, const char* name) {
+    if (!n || g_state.load() != 2 || queue != g_gameQueue.load()) return;
+    if (!seen.load() && !seen.exchange(true)) logf("the game submits its frames with %s", name);
+    std::shared_ptr<ensx::Xefg> fg;
+    {
+        std::lock_guard<std::mutex> l(g_currentMx);
+        fg = g_current;
     }
+    if (fg) fg->gameSubmit();
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL h_submit(VkQueue queue, uint32_t n, const VkSubmitInfo* infos, VkFence fence) {
+    static std::atomic<bool> seen{false};
+    game_submit(queue, n, seen, "vkQueueSubmit");
     const auto l = queue_lock();
     return n_submit(queue, n, infos, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL h_submit2(VkQueue queue, uint32_t n, const VkSubmitInfo2* infos, VkFence fence) {
+    static std::atomic<bool> seen{false};
+    game_submit(queue, n, seen, "vkQueueSubmit2");
+    const auto l = queue_lock();
+    return n_submit2(queue, n, infos, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL h_submit2khr(VkQueue queue, uint32_t n, const VkSubmitInfo2* infos, VkFence fence) {
+    static std::atomic<bool> seen{false};
+    game_submit(queue, n, seen, "vkQueueSubmit2KHR");
+    const auto l = queue_lock();
+    return n_submit2khr(queue, n, infos, fence);
 }
 
 // It must be possible to copy the game's depth and motion vectors.
@@ -1164,6 +1191,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
         Swap* sw = (info && info->swapchainCount == 1) ? find(info->pSwapchains[0]) : nullptr;
         if (sw) {
             s.lastPresentQueue = queue;
+            g_gameQueue = queue;
             const uint32_t i = info->pImageIndices[0];
             RECT rc{};
             if (sw->retired || !s.presenter || i >= sw->slots.size() || (s.presenter->fg && s.presenter->fg->broken()))
@@ -1310,6 +1338,7 @@ VKAPI_ATTR void VKAPI_CALL h_destroyDevice(VkDevice dev, const VkAllocationCallb
             s.ready = false;
             s.queues.clear();
             s.lastPresentQueue = VK_NULL_HANDLE;
+            g_gameQueue = VK_NULL_HANDLE;
         }
     }
     n_destroyDevice(dev, a);
@@ -1377,6 +1406,8 @@ void* ensx_hook(const char* name, void* next) {
     HOOK(vkDestroyDevice, n_destroyDevice, h_destroyDevice)
     HOOK(vkCreateImage, n_createImage, h_createImage)
     HOOK(vkQueueSubmit, n_submit, h_submit)
+    HOOK(vkQueueSubmit2, n_submit2, h_submit2)
+    HOOK(vkQueueSubmit2KHR, n_submit2khr, h_submit2khr)
     HOOK(vkQueueBindSparse, n_bindSparse, h_bindSparse)
 #undef HOOK
     return next;
