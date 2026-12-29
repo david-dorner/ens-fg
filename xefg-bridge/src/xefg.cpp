@@ -1,13 +1,12 @@
 #include "xefg.h"
-#include "common.h"
-#include "unlocker.h"
 
 #include <xell/xell_d3d12.h>
 #include <xess_fg/xefg_swapchain_d3d12.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -16,14 +15,23 @@
 #define XEFG_FNS(X) \
     X(xefgSwapChainD3D12CreateContext) X(xefgSwapChainSetLatencyReduction) X(xefgSwapChainSetLoggingCallback) \
     X(xefgSwapChainD3D12InitFromSwapChainDesc) X(xefgSwapChainD3D12GetSwapChainPtr) \
-    X(xefgSwapChainSetNumInterpolatedFrames) X(xefgSwapChainSetEnabled) X(xefgSwapChainSetUiCompositionState) \
+    X(xefgSwapChainSetNumInterpolatedFrames) X(xefgSwapChainSetEnabled) \
     X(xefgSwapChainD3D12TagFrameResource) X(xefgSwapChainTagFrameConstants) \
     X(xefgSwapChainGetProperties) X(xefgSwapChainSetPresentId) X(xefgSwapChainGetLastPresentStatus) X(xefgSwapChainDestroy)
 
 namespace ensx {
 namespace {
 
-// The folder of this DLL (libxess_fg.dll and libxell.dll are there too).
+void say(Xefg::Log log, const char* fmt, ...) {
+    char buf[512];
+    va_list a;
+    va_start(a, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, a);
+    va_end(a);
+    if (log) log(buf);
+}
+
+// Ordner, in dem diese DLL liegt (dort liegen auch libxess_fg.dll und libxell.dll).
 std::wstring own_dir() {
     HMODULE self = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -39,7 +47,7 @@ void xefg_log(const char* message, xefg_swapchain_logging_level_t level, void* u
     static int n = 0;
     if (message && n < 40) {
         ++n;
-        say(reinterpret_cast<Xefg::Log>(user), "Intel (level %d): %s", static_cast<int>(level), message);
+        say(reinterpret_cast<Xefg::Log>(user), "Intel (Stufe %d): %s", static_cast<int>(level), message);
     }
 }
 
@@ -54,31 +62,39 @@ struct Xefg::Impl {
     xell_context_handle_t xell{};
     xefg_swapchain_handle_t fg{};
     uint32_t interpolated{1};
-    uint32_t limit{};         // frame limit, as last asked for
+    uint32_t limit{};         // Bildraten-Limit, wie zuletzt verlangt
+    uint32_t appliedInterval{};  // zuletzt an XeLL gegebenes Intervall (us); 0 = aus
     int limitLines{};
     uint32_t maxInterpolated{1};
-    std::atomic<bool> submitted{false};  // the game has handed this frame's first work to the GPU
-    std::atomic<uint32_t> id{1};         // frame number, the same for XeLL and XeFG
-    uint32_t tagged{};        // frames with data in a row
+    uint32_t id{1};           // Bildnummer fuer XeLL und XeFG, gleich
+    uint32_t tagged{};        // Bilder mit Daten in Folge
     bool enabled{};
     bool ready{};
-    std::atomic<bool> broken{};
     int lastResult{};
-    std::atomic<int> errors{};  // game thread and present thread
+    int errors{};
     uint64_t rendered{}, output{}, withData{}, withHud{};
-    uint64_t lastRendered{};  // for the frame rate since the last status line
+    uint64_t lastRendered{};  // fuer die Bildrate seit der letzten Meldung
     uint64_t lastOutput{};
     ULONGLONG since{};
-    LARGE_INTEGER last{}, freq{};  // GetTickCount64 is too coarse for frame times (10-16 ms)
-    std::atomic<int64_t> sleepTicks{};  // since the last status line: XeLL's wait (game thread)
-    double presentMs{};                 // and Present (present thread)
-    LARGE_INTEGER presentStart{};
-    uint32_t lastShown{1};
-    inline static int shown{};     // lines about the frame data, for the whole session
+    LARGE_INTEGER last{}, freq{};  // GetTickCount64 ist fuer Bildzeiten zu grob (10-16 ms)
+    int shown{};                   // Diagnosezeilen zu den Bilddaten
+    bool rendering{};              // Grafikarbeit dieses Bildes ist XeLL schon gemeldet
+    bool early{};                  // ... und zwar beim ersten Submit des Spiels
+    LARGE_INTEGER renderAt{};
+    uint64_t earlyFrames{};        // seit der letzten Meldung
+    double earlyMs{};              // Summe: erster Submit bis Present
 
-    void marker(xell_latency_marker_type_t m) { marker(m, id); }
-    void marker(xell_latency_marker_type_t m, uint32_t frame) {
-        if (ready) xellAddMarkerData(xell, frame, m);
+    void marker(xell_latency_marker_type_t m) {
+        if (ready) xellAddMarkerData(xell, id, m);
+    }
+    // Spiellogik ist fertig, ab jetzt Grafikarbeit (einmal je Bild)
+    bool startRender() {
+        if (!ready || rendering) return false;
+        rendering = true;
+        early = false;
+        marker(XELL_SIMULATION_END);
+        marker(XELL_RENDERSUBMIT_START);
+        return true;
     }
     void check(const char* what, int r) {
         if (r != 0 && errors < 12) {
@@ -92,7 +108,7 @@ struct Xefg::Impl {
         check("xefgSwapChainSetEnabled", r);
         if (r >= 0) enabled = on;
         static int n = 0;
-        if (n++ < 20) say(log, "generated images %s (rc %d)", on ? "on" : "off", r);
+        if (n++ < 20) say(log, "Zwischenbilder %s (rc %d)", on ? "ein" : "aus", r);
     }
 };
 
@@ -101,20 +117,18 @@ std::shared_ptr<Xefg> Xefg::create(ID3D12Device* device, uint32_t interpolated, 
     x->p = std::make_unique<Impl>();
     Impl& s = *x->p;
     s.log = log;
-    // Intel's own maximum is 3 (4x); MFG-Unlocker's is 5
-    const uint32_t most = unlocker::state() == unlocker::InUse ? 5 : 3;
-    s.interpolated = std::clamp(interpolated, 1u, most);
+    s.interpolated = std::clamp(interpolated, 1u, 3u);
     QueryPerformanceFrequency(&s.freq);
     const std::wstring dir = own_dir();
     HMODULE ll = LoadLibraryExW((dir + L"libxell.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     HMODULE fg = LoadLibraryExW((dir + L"libxess_fg.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!ll || !fg) {
-        say(log, "libxell.dll / libxess_fg.dll do not load");
+        say(log, "libxell.dll / libxess_fg.dll laden nicht");
         return nullptr;
     }
 #define LOAD(mod, n) \
     s.n = reinterpret_cast<decltype(&::n)>(GetProcAddress(mod, #n)); \
-    if (!s.n) { say(log, "missing function: " #n); return nullptr; }
+    if (!s.n) { say(log, "Funktion fehlt: " #n); return nullptr; }
 #define LOAD_LL(n) LOAD(ll, n)
 #define LOAD_FG(n) LOAD(fg, n)
     XELL_FNS(LOAD_LL)
@@ -123,17 +137,17 @@ std::shared_ptr<Xefg> Xefg::create(ID3D12Device* device, uint32_t interpolated, 
 #undef LOAD_LL
 #undef LOAD
     int r = s.xellD3D12CreateContext(device, &s.xell);
-    if (r != 0) { say(log, "XeLL context -> %d", r); s.xell = nullptr; return nullptr; }
+    if (r != 0) { say(log, "XeLL-Kontext -> %d", r); s.xell = nullptr; return nullptr; }
     r = s.xefgSwapChainD3D12CreateContext(device, &s.fg);
-    if (r < 0) { say(log, "XeFG context -> %d", r); s.fg = nullptr; return nullptr; }
+    if (r < 0) { say(log, "XeFG-Kontext -> %d", r); s.fg = nullptr; return nullptr; }
     r = s.xefgSwapChainSetLatencyReduction(s.fg, s.xell);
-    if (r < 0) { say(log, "connecting XeFG to XeLL -> %d", r); return nullptr; }
+    if (r < 0) { say(log, "XeFG mit XeLL verbinden -> %d", r); return nullptr; }
     xefg_swapchain_properties_t props{};
     r = s.xefgSwapChainGetProperties(s.fg, &props);
     s.check("xefgSwapChainGetProperties", r);
-    if (r >= 0 && props.maxSupportedInterpolations) s.maxInterpolated = std::min(props.maxSupportedInterpolations, most);
+    if (r >= 0 && props.maxSupportedInterpolations) s.maxInterpolated = std::min(props.maxSupportedInterpolations, 3u);
     if (r >= 0 && props.maxSupportedInterpolations && s.interpolated > props.maxSupportedInterpolations) {
-        say(log, "%u generated images asked for, the GPU can do %u", s.interpolated, props.maxSupportedInterpolations);
+        say(log, "%u Zwischenbilder verlangt, GPU kann %u", s.interpolated, props.maxSupportedInterpolations);
         s.interpolated = props.maxSupportedInterpolations;
     }
     s.xefgSwapChainSetLoggingCallback(s.fg, XEFG_SWAPCHAIN_LOGGING_LEVEL_WARNING, &xefg_log,
@@ -141,17 +155,13 @@ std::shared_ptr<Xefg> Xefg::create(ID3D12Device* device, uint32_t interpolated, 
     return x;
 }
 
-// xefg_swapchain.h on xefgSwapChainSetNumInterpolatedFrames: after any error but this one XeSS FG has
-// switched itself off and the swap-chain has to be made anew.
-static bool fatal(int r) { return r < 0 && r != XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT; }
-
 uint32_t Xefg::maxInterpolated() const { return p->maxInterpolated; }
 
 Xefg::~Xefg() {
     if (!p) return;
     disable();
     if (p->fg && p->xefgSwapChainDestroy) p->check("xefgSwapChainDestroy", p->xefgSwapChainDestroy(p->fg));
-    if (p->xell && p->xellDestroyContext) p->xellDestroyContext(p->xell);  // only after XeFG
+    if (p->xell && p->xellDestroyContext) p->xellDestroyContext(p->xell);  // erst nach XeFG
 }
 
 bool Xefg::init(ID3D12CommandQueue* queue, IDXGIFactory2* factory, HWND hwnd,
@@ -161,50 +171,52 @@ bool Xefg::init(ID3D12CommandQueue* queue, IDXGIFactory2* factory, HWND hwnd,
     init.initFlags = XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH;
     init.maxInterpolatedFrames = XEFG_SWAPCHAIN_USE_MAX_SUPPORTED_INTERPOLATED_FRAMES;
     init.uiMode = XEFG_SWAPCHAIN_UI_MODE_AUTO;
+    // -12 (MISMATCH_INPUT_RESOURCES) und -9 (OPERATION_IN_PROGRESS) heissen: Eingaben noch
+    // nicht bereit. Beim Einschalten normal (README: -12, direkt danach 0), also kurz warten.
     int r = s.xefgSwapChainD3D12InitFromSwapChainDesc(s.fg, hwnd, &desc, nullptr, queue, factory, &init);
-    if (r < 0) { say(s.log, "creating the XeFG swap-chain -> %d", r); return false; }
+    for (int i = 0; i < 3 && (r == -12 || r == -9); ++i) {
+        say(s.log, "XeFG-Swapchain anlegen -> %d (Versuch %d)", r, i + 1);
+        r = s.xefgSwapChainD3D12InitFromSwapChainDesc(s.fg, hwnd, &desc, nullptr, queue, factory, &init);
+    }
+    if (r < 0) { say(s.log, "XeFG-Swapchain anlegen -> %d", r); return false; }
     r = s.xefgSwapChainD3D12GetSwapChainPtr(s.fg, IID_PPV_ARGS(out));
-    if (r < 0 || !*out) { say(s.log, "getting the XeFG swap-chain -> %d", r); return false; }
+    if (r < 0 || !*out) { say(s.log, "XeFG-Swapchain abholen -> %d", r); return false; }
     const int nr = s.xefgSwapChainSetNumInterpolatedFrames(s.fg, s.interpolated);
     s.check("xefgSwapChainSetNumInterpolatedFrames", nr);
-    s.broken = fatal(nr);
-    // By default XeSS FG interpolates the HUD and menus with the scene (ghosting in menus) and only
-    // looks at the HUD-less image. With composition it generates from the HUD-less image and puts
-    // the UI of the rendered frame on top.
-    s.check("xefgSwapChainSetUiCompositionState",
-            s.xefgSwapChainSetUiCompositionState(s.fg, XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED));
     xell_sleep_params_t sleep{};
     sleep.bLowLatencyMode = 1;
     const int sr = s.xellSetSleepMode(s.xell, &sleep);
     s.check("xellSetSleepMode", sr);
     s.ready = true;
     s.since = GetTickCount64();
-    say(s.log, "XeFG swap-chain ready, %u generated image(s) per frame", s.interpolated);
+    say(s.log, "XeFG-Swapchain bereit, %u Zwischenbild(er) je Bild", s.interpolated);
     s.check("xellSleep", s.xellSleep(s.xell, s.id));
     s.marker(XELL_SIMULATION_START);
     return true;
 }
 
-bool Xefg::broken() const { return p->broken; }
-
 uint32_t Xefg::limit() const { return p->limit; }
 
 void Xefg::setLimit(uint32_t fps) {
     Impl& s = *p;
+    s.limit = fps;  // Wunsch merken: gilt auch, wenn der Aufruf vor init() kommt
     if (!s.ready) return;
-    s.limit = fps;
+    // Nur bei echter Aenderung an XeLL geben: xellSetSleepMode laesst die GPU warten.
     const bool valid = fps >= 20 && fps <= 1000;
+    const uint32_t interval = valid ? 1000000u / fps : 0;
+    if (interval == s.appliedInterval && s.limitLines) return;
+    s.appliedInterval = interval;
     xell_sleep_params_t sleep{};
     sleep.bLowLatencyMode = 1;
-    // XeLL counts the generated images itself: the value is for the images shown
-    sleep.minimumIntervalUs = valid ? 1000000u / fps : 0;
+    // XeLL zaehlt die Zwischenbilder selbst mit: der Wert gilt fuer die ausgegebenen Bilder
+    sleep.minimumIntervalUs = interval;
     const int r = s.xellSetSleepMode(s.xell, &sleep);
     s.check("xellSetSleepMode", r);
     if (s.limitLines >= 40) return;
     ++s.limitLines;
-    if (valid) say(s.log, "frame limit %u/s (rc %d)", fps, r);
-    else if (fps) say(s.log, "frame limit %u ignored (allowed: 20 to 1000)", fps);
-    else say(s.log, "frame limit off (rc %d)", r);
+    if (valid) say(s.log, "Bildraten-Limit %u/s (rc %d)", fps, r);
+    else if (fps) say(s.log, "Bildraten-Limit %u ignoriert (erlaubt: 20 bis 1000)", fps);
+    else say(s.log, "Bildraten-Limit aus (rc %d)", r);
 }
 
 void Xefg::disable() {
@@ -212,21 +224,28 @@ void Xefg::disable() {
     if (p) p->tagged = 0;
 }
 
-// XeLL lets a frame start so that its first GPU work arrives when the GPU is done with the last
-// frame. That is the game's first submit, not our copy at the end of the frame.
-void Xefg::gameSubmit() {
-    if (!p->ready || p->submitted.exchange(true)) return;
-    p->marker(XELL_SIMULATION_END);
-    p->marker(XELL_RENDERSUBMIT_START);
+void Xefg::renderStart() {
+    Impl& s = *p;
+    if (!s.startRender()) return;
+    s.early = true;
+    QueryPerformanceCounter(&s.renderAt);
 }
 
-void Xefg::submitBegin() { gameSubmit(); }  // if the game submitted nothing itself
+void Xefg::submitBegin() {
+    Impl& s = *p;
+    if (s.early) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        s.earlyMs += (now.QuadPart - s.renderAt.QuadPart) * 1000.0 / s.freq.QuadPart;
+        ++s.earlyFrames;
+        s.early = false;
+    }
+    s.startRender();  // kein frueher Submit gesehen: wie bisher erst hier
+}
 
 void Xefg::submitEnd() { p->marker(XELL_RENDERSUBMIT_END); }
 
-uint32_t Xefg::frameId() const { return p->id; }
-
-void Xefg::beforePresent(uint32_t id, const EnsxFrame* frame, ID3D12Resource* depth, ID3D12Resource* motion,
+void Xefg::beforePresent(const EnsxFrame* frame, ID3D12Resource* depth, ID3D12Resource* motion,
                          ID3D12Resource* hudless, uint32_t width, uint32_t height) {
     Impl& s = *p;
     if (!s.ready) return;
@@ -235,15 +254,14 @@ void Xefg::beforePresent(uint32_t id, const EnsxFrame* frame, ID3D12Resource* de
     const float ms = s.last.QuadPart
         ? static_cast<float>((now.QuadPart - s.last.QuadPart) * 1000.0 / s.freq.QuadPart) : 0.0f;
     s.last = now;
-    // Only when the choice in the menu changed: the call may rebuild shaders
+    // Auswahl im Menue geaendert: nur dann, der Aufruf kann Shader neu bauen
     const uint32_t wanted = frame ? std::min(frame->interpolated, s.maxInterpolated) : 0;
     if (wanted && wanted != s.interpolated) {
         s.enable(false);
         s.tagged = 0;
         const int r = s.xefgSwapChainSetNumInterpolatedFrames(s.fg, wanted);
-        say(s.log, "generated images per frame: %u (rc %d)", wanted, r);
-        s.interpolated = wanted;  // after an error too: not tried again every frame
-        if (fatal(r)) s.broken = true;
+        say(s.log, "Zwischenbilder je Bild: %u (rc %d)", wanted, r);
+        s.interpolated = wanted;  // auch nach Fehler: nicht jedes Bild neu versuchen
     }
     bool ok = frame && depth && motion;
     if (ok) {
@@ -253,20 +271,20 @@ void Xefg::beforePresent(uint32_t id, const EnsxFrame* frame, ID3D12Resource* de
         res.incomingState = D3D12_RESOURCE_STATE_COMMON;
         res.type = XEFG_SWAPCHAIN_RES_DEPTH;
         res.pResource = depth;
-        int r = s.xefgSwapChainD3D12TagFrameResource(s.fg, nullptr, id, &res);
-        s.check("TagFrameResource(depth)", r);
+        int r = s.xefgSwapChainD3D12TagFrameResource(s.fg, nullptr, s.id, &res);
+        s.check("TagFrameResource(Tiefe)", r);
         ok = r >= 0;
         res.type = XEFG_SWAPCHAIN_RES_MOTION_VECTOR;
         res.pResource = motion;
-        r = s.xefgSwapChainD3D12TagFrameResource(s.fg, nullptr, id, &res);
-        s.check("TagFrameResource(motion)", r);
+        r = s.xefgSwapChainD3D12TagFrameResource(s.fg, nullptr, s.id, &res);
+        s.check("TagFrameResource(Bewegung)", r);
         ok = ok && r >= 0;
-        if (hudless) {  // optional: it works without, but the HUD is more likely to flicker
+        if (hudless) {  // optional: ohne geht es auch, nur das HUD flackert dann eher
             res.type = XEFG_SWAPCHAIN_RES_HUDLESS_COLOR;
             res.pResource = hudless;
             res.resourceSize = {width, height};
-            r = s.xefgSwapChainD3D12TagFrameResource(s.fg, nullptr, id, &res);
-            s.check("TagFrameResource(without HUD)", r);
+            r = s.xefgSwapChainD3D12TagFrameResource(s.fg, nullptr, s.id, &res);
+            s.check("TagFrameResource(ohne HUD)", r);
             if (r >= 0) ++s.withHud;
         }
 
@@ -284,57 +302,52 @@ void Xefg::beforePresent(uint32_t id, const EnsxFrame* frame, ID3D12Resource* de
             ++s.shown;
             const float* v = frame->view;
             const float* m = frame->proj;
-            say(s.log, "frame data %u: jitter %.3f %.3f%s, MV scale %.3f %.3f, reset %u, %.2f ms", id,
-                frame->jitterX, frame->jitterY, jitterBad ? " (OUTSIDE +-0.5)" : "",
+            say(s.log, "Bilddaten %u: Jitter %.3f %.3f%s, MV-Skala %.3f %.3f, Reset %u, %.2f ms", s.id,
+                frame->jitterX, frame->jitterY, jitterBad ? " (AUSSERHALB +-0.5)" : "",
                 frame->motionScaleX, frame->motionScaleY, c.resetHistory, ms);
             for (int i = 0; i < 4; ++i)
                 say(s.log, "  View[%d] %.4f %.4f %.4f %.4f | Proj[%d] %.4f %.4f %.4f %.4f", i, v[i * 4],
                     v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3], i, m[i * 4], m[i * 4 + 1], m[i * 4 + 2], m[i * 4 + 3]);
         }
-        r = s.xefgSwapChainTagFrameConstants(s.fg, id, &c);
+        r = s.xefgSwapChainTagFrameConstants(s.fg, s.id, &c);
         s.check("TagFrameConstants", r);
         ok = ok && r >= 0;
     }
     s.tagged = ok ? s.tagged + 1 : 0;
     if (ok) ++s.withData;
     s.enable(s.tagged >= 2);
-    s.check("SetPresentId", s.xefgSwapChainSetPresentId(s.fg, id));
-    s.marker(XELL_PRESENT_START, id);
-    QueryPerformanceCounter(&s.presentStart);
+    s.check("SetPresentId", s.xefgSwapChainSetPresentId(s.fg, s.id));
+    s.marker(XELL_PRESENT_START);
 }
 
-void Xefg::afterPresent(uint32_t id) {
+void Xefg::afterPresent() {
     Impl& s = *p;
     if (!s.ready) return;
-    s.marker(XELL_PRESENT_END, id);
-    LARGE_INTEGER presented{};
-    QueryPerformanceCounter(&presented);
-    s.presentMs += (presented.QuadPart - s.presentStart.QuadPart) * 1000.0 / s.freq.QuadPart;
-    s.lastShown = 1;
+    s.marker(XELL_PRESENT_END);
     xefg_swapchain_present_status_t st{};
     const int r = s.xefgSwapChainGetLastPresentStatus(s.fg, &st);
     ++s.rendered;
     if (r >= 0) {
         s.output += st.framesPresented;
-        s.lastShown = st.framesPresented;
         if (static_cast<int>(st.frameGenResult) != s.lastResult) {
             s.lastResult = static_cast<int>(st.frameGenResult);
             static int n = 0;
-            if (n++ < 20) say(s.log, "XeFG result now %d (0 = good), frame %llu", s.lastResult,
+            if (n++ < 20) say(s.log, "XeFG-Ergebnis jetzt %d (0 = gut), Bild %llu", s.lastResult,
                               static_cast<unsigned long long>(s.rendered));
         }
     }
     if (s.rendered == 1 || s.rendered == 120 || s.rendered % 600 == 0) {
         const ULONGLONG now = GetTickCount64();
         const double sec = (now - s.since) / 1000.0;
-        say(s.log, "status: %llu frames from the game, %llu shown, %llu with depth/motion, %llu without HUD, %.1f rendered/s, %.1f shown/s",
+        say(s.log, "Stand: %llu Bilder vom Spiel, %llu ausgegeben, %llu mit Tiefe/Bewegung, %llu ohne HUD, %.1f Spielbilder/s, %.1f ausgegeben/s",
             static_cast<unsigned long long>(s.rendered), static_cast<unsigned long long>(s.output),
             static_cast<unsigned long long>(s.withData), static_cast<unsigned long long>(s.withHud),
             sec > 0 ? (s.rendered - s.lastRendered) / sec : 0.0, sec > 0 ? (s.output - s.lastOutput) / sec : 0.0);
-        const double n = static_cast<double>(std::max<uint64_t>(s.rendered - s.lastRendered, 1));
-        say(s.log, "per rendered frame: XeLL waits %.2f ms, Present takes %.2f ms",
-            s.sleepTicks.exchange(0) * 1000.0 / s.freq.QuadPart / n, s.presentMs / n);
-        s.presentMs = 0;
+        say(s.log, "XeLL: %llu von %llu Bildern mit Marke beim ersten Submit, im Schnitt %.1f ms vor Present",
+            static_cast<unsigned long long>(s.earlyFrames), static_cast<unsigned long long>(s.rendered - s.lastRendered),
+            s.earlyFrames ? s.earlyMs / s.earlyFrames : 0.0);
+        s.earlyFrames = 0;
+        s.earlyMs = 0;
         s.since = now;
         s.lastRendered = s.rendered;
         s.lastOutput = s.output;
@@ -344,16 +357,12 @@ void Xefg::afterPresent(uint32_t id) {
 void Xefg::pace() {
     Impl& s = *p;
     if (!s.ready) return;
-    LARGE_INTEGER a{}, b{};
-    QueryPerformanceCounter(&a);
     ++s.id;
+    // XeLL will xellSleep in jedem Bild, auch ohne Limit (Developer Guide): hier passiert die
+    // Latenzsenkung, und mit Limit haelt derselbe Aufruf die Bildrate.
     s.check("xellSleep", s.xellSleep(s.xell, s.id));
     s.marker(XELL_SIMULATION_START);
-    s.submitted = false;
-    QueryPerformanceCounter(&b);
-    s.sleepTicks += b.QuadPart - a.QuadPart;
+    s.rendering = false;
 }
-
-uint32_t Xefg::lastShown() const { return p->lastShown; }
 
 }  // namespace ensx
