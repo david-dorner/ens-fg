@@ -4,6 +4,13 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [Unreleased]
+
+### Changed
+- "Neural Rendering (DLSS 5)" is shown on every GeForce RTX card NVIDIA's `nvngx_dlssnr.dll` supports.
+  That is still only RTX 50 with the file in this version; a newer file from NVIDIA with RTX 40 support
+  needs no change of the mod.
+
 ## [1.4.0] - 2026-12-30
 
 ### Added

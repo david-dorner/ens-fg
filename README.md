@@ -153,7 +153,9 @@ To release: bump `version` in `Cargo.toml`, add a `## [x.y.z]` section to
 [`CHANGELOG.md`](CHANGELOG.md) and a `## x.y.z` section to
 [`docs/nexus/changelog.txt`](docs/nexus/changelog.txt), commit, then push a tag `vx.y.z`. GitHub Actions
 builds the zips, publishes a GitHub Release (its notes are the changelog sections since the previous
-tag) and uploads the zip to Nexus Mods. The build fails when one of the sections is missing.
+tag) and uploads the zip to Nexus Mods. The build fails when one of the sections is missing. The
+Changelogs tab on Nexus may keep showing the old list ([a bug there](https://github.com/Nexus-Mods/upload-action/issues/37)):
+open any older changelog on the mod's edit page and save it unchanged.
 
 ## Credits
 

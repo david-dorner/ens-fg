@@ -30,6 +30,19 @@ fn family_of(arch: u32, implementation: u32) -> Family {
     }
 }
 
+impl Family {
+    /// Its NV_GPU_ARCH_INFO architecture (the lowest one for `Native`), None = not an RTX card.
+    pub fn arch(self) -> Option<u32> {
+        match self {
+            Family::Other => None,
+            Family::Turing => Some(0x160),
+            Family::Ampere => Some(0x170),
+            Family::Ada => Some(0x190),
+            Family::Native => Some(0x1b0),
+        }
+    }
+}
+
 /// (PCI device id, family) of every NVIDIA card; empty without an NVIDIA driver.
 fn cards() -> &'static [(u32, Family)] {
     static CARDS: OnceLock<Vec<(u32, Family)>> = OnceLock::new();

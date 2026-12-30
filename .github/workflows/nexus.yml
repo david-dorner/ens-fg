@@ -97,3 +97,14 @@ jobs:
           update_mod_version: "true"
           mod_id: "24958054957566"
           changelog: ${{ steps.prep.outputs.changelog }}
+
+      # Nexus saves the changelog, but the mod page keeps showing its old copy (their bug BLU-1269,
+      # https://github.com/Nexus-Mods/upload-action/issues/37).
+      - name: Check the changelog, say how to make the page show it
+        env:
+          VER: ${{ steps.prep.outputs.version }}
+        run: |
+          curl -sS --fail --retry 3 -m 30 https://api.nexusmods.com/v3/mods/24958054957566/changelogs > saved.json
+          jq -e --arg v "$VER" '.data[] | select(.version == $v) | .entries | length > 0' saved.json > /dev/null \
+            || { echo "::error::Nexus has no changelog for $VER"; exit 1; }
+          echo "::notice title=One step by hand::Nexus saved the changelog of $VER, but its page may not show it: edit the mod on Nexus, open any older changelog and save it unchanged. Do not add the text again, it would be there twice."

@@ -62,6 +62,9 @@ pub static MODEL: Setting = Setting::new("nr_model", 0, 2);
 
 /// The file was in our folder when the mod started (NGX looks for it only once, at its start).
 static PRESENT: AtomicBool = AtomicBool::new(false);
+/// The oldest card generation the file says it runs on (NVAPI architecture id), RTX 50 if it does not say.
+static MIN_ARCH: AtomicU32 = AtomicU32::new(RTX_50);
+const RTX_50: u32 = 0x1b0;
 /// given up for this session
 static DEAD: AtomicBool = AtomicBool::new(false);
 /// what NGX says: 0 = not known yet, 1 = this card and driver can do it, 2 = they cannot
@@ -71,7 +74,51 @@ pub fn read_cfg(txt: &str, folder: &Path) {
     for s in [&SWITCH, &INTENSITY, &STRUCTURE, &TONE, &CHARACTER, &AUTO_MASK, &MODEL] {
         s.read(txt);
     }
-    PRESENT.store(folder.join(FILE).is_file(), SeqCst);
+    let file = folder.join(FILE);
+    PRESENT.store(file.is_file(), SeqCst);
+    let said = std::fs::File::open(&file).ok().and_then(|mut f| declared_arch(&mut f));
+    MIN_ARCH.store(said.unwrap_or(RTX_50), SeqCst);
+}
+
+/// The architecture an NGX feature DLL declares: its export NVSDK_NGX_GetGPUArchitecture is
+/// `mov eax, <id>; ret`. Read from the file, not asked in the process, where other tools change such
+/// answers (MFG-Unlocker does for DLSS FG).
+fn declared_arch(f: &mut (impl std::io::Read + std::io::Seek)) -> Option<u32> {
+    let mut read = |at: u32, n: usize| -> Option<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        f.seek(std::io::SeekFrom::Start(at as u64)).ok()?;
+        f.read_exact(&mut b).ok()?;
+        Some(b)
+    };
+    let u16_at = |b: &[u8], i: usize| Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?) as usize);
+    let u32_at = |b: &[u8], i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    // PE32+: section count @6, size of the optional header @20, export directory @24 + 112
+    let pe = u32_at(&read(0, 64)?, 60)?;
+    let head = read(pe, 24 + 120)?;
+    if head[..4] != *b"PE\0\0" || u16_at(&head, 24)? != 0x20b {
+        return None;
+    }
+    let sections = read(pe.checked_add(24 + u16_at(&head, 20)? as u32)?, u16_at(&head, 6)? * 40)?;
+    // address in memory -> place in the file
+    let place = |rva: u32| {
+        sections.chunks_exact(40).find_map(|s| {
+            let (va, size, raw) = (u32_at(s, 12)?, u32_at(s, 16)?, u32_at(s, 20)?);
+            (rva >= va && rva - va < size).then(|| raw.checked_add(rva - va)).flatten()
+        })
+    };
+    let dir = read(place(u32_at(&head, 24 + 112)?)?, 40)?;
+    let count = u32_at(&dir, 24)?.min(4096) as usize;
+    let (functions, names, ordinals) = (place(u32_at(&dir, 28)?)?, read(place(u32_at(&dir, 32)?)?, count * 4)?, read(place(u32_at(&dir, 36)?)?, count * 2)?);
+    const NAME: &[u8] = b"NVSDK_NGX_GetGPUArchitecture\0";
+    let i = (0..count).find(|&i| u32_at(&names, i * 4).and_then(place).and_then(|p| read(p, NAME.len())).is_some_and(|n| n == NAME))?;
+    let entry = functions.checked_add(u16_at(&ordinals, i * 2)? as u32 * 4)?;
+    let function = u32_at(&read(entry, 4)?, 0)?;
+    let code = read(place(function)?, 6)?;
+    (code[0] == 0xb8 && code[5] == 0xc3).then(|| u32_at(&code, 1)).flatten()
+}
+/// Does the file run on this card?
+fn fits(card: crate::gpu::Family, min_arch: u32) -> bool {
+    card.arch().is_some_and(|a| a >= min_arch)
 }
 
 /// Switched on and able to run, as far as is known: asked at every render pass.
@@ -95,15 +142,15 @@ pub enum Row {
     Failed,
 }
 pub fn row() -> Row {
-    let native = crate::gpu::game_family() == crate::gpu::Family::Native;
+    let fits = fits(crate::gpu::game_family(), MIN_ARCH.load(Relaxed));
     let present = PRESENT.load(Relaxed);
-    if native && present && ANSWER.load(Relaxed) == 0 {
+    if fits && present && ANSWER.load(Relaxed) == 0 {
         with_core(|_| ());
     }
-    row_for(native, present, ANSWER.load(Relaxed), DEAD.load(Relaxed))
+    row_for(fits, present, ANSWER.load(Relaxed), DEAD.load(Relaxed))
 }
-fn row_for(native: bool, present: bool, answer: u32, dead: bool) -> Row {
-    match (native, present, answer, dead) {
+fn row_for(fits: bool, present: bool, answer: u32, dead: bool) -> Row {
+    match (fits, present, answer, dead) {
         (false, ..) => Row::None,
         (_, false, ..) => Row::FileMissing,
         (_, _, 2, _) => Row::Unsupported,
@@ -666,6 +713,40 @@ mod tests {
         for (txt, want) in [("nr_tone=55", 55), ("nr_tone = 40 %", 40), ("nr_tone=101", 30), ("nr_tone=x", 30), ("nr_tones=5", 30), ("", 30), ("a=1\r\nnr_tone=0\r\n", 0)] {
             s.read(txt);
             assert_eq!(s.get(), want, "{txt}");
+        }
+    }
+
+    #[test]
+    fn cards_the_file_runs_on() {
+        use crate::gpu::Family::*;
+        assert_eq!([Other, Turing, Ampere, Ada, Native].map(|f| fits(f, 0x1b0)), [false, false, false, false, true]);
+        assert_eq!([Other, Turing, Ampere, Ada, Native].map(|f| fits(f, 0x190)), [false, false, false, true, true]);
+        // a DLL with one section (0x1000 in memory, 0x200 in the file) and two exports
+        let mut b = vec![0u8; 0x400];
+        let mut put = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
+        put(60, &0x40u32.to_le_bytes());
+        put(0x40, b"PE\0\0");
+        put(0x46, &1u16.to_le_bytes());
+        put(0x54, &240u16.to_le_bytes());
+        put(0x58, &0x20bu16.to_le_bytes());
+        put(0x58 + 112, &0x1000u32.to_le_bytes());
+        for (at, v) in [(12, 0x1000u32), (16, 0x200), (20, 0x200)] {
+            put(0x58 + 240 + at, &v.to_le_bytes());
+        }
+        for (at, v) in [(24, 2u32), (28, 0x1040), (32, 0x1050), (36, 0x1060), (0x40, 0x1100), (0x44, 0x1110), (0x50, 0x1080), (0x54, 0x1090)] {
+            put(0x200 + at, &v.to_le_bytes());
+        }
+        put(0x260, &[1, 0, 0, 0]); // the names' functions are the second and the first
+        put(0x280, b"Another\0");
+        put(0x290, b"NVSDK_NGX_GetGPUArchitecture\0");
+        put(0x300, &[0xb8, 0x90, 1, 0, 0, 0xc3]);
+        assert_eq!(declared_arch(&mut std::io::Cursor::new(&b)), Some(0x190));
+        b[0x305] = 0x90;
+        assert_eq!(declared_arch(&mut std::io::Cursor::new(&b)), None);
+        assert_eq!(declared_arch(&mut std::io::Cursor::new(&b[..0x100])), None);
+        // NVIDIA's own file, where it was downloaded
+        if let Ok(mut f) = std::fs::File::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party").join(FILE)) {
+            assert_eq!(declared_arch(&mut f), Some(RTX_50));
         }
     }
 
