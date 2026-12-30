@@ -1200,6 +1200,11 @@ pub(super) fn forget_backbuffer(image: u64) {
     }
 }
 
+/// Is it an image of the game's swap-chain?
+pub(super) fn is_backbuffer(image: u64) -> bool {
+    bb_image(image).is_some()
+}
+
 fn bb_image(image: u64) -> Option<BbImage> {
     BB.lock().ok()?.iter().find(|b| b.image == image).copied()
 }

@@ -47,14 +47,15 @@ void xefg_log(const char* message, xefg_swapchain_logging_level_t level, void* u
     }
 }
 
-// Below this many rendered frames per second XeLL's own limit is too low on Intel Arc: by one refresh
-// of the screen per rendered frame (measured on an Arc 140V: wrong at 25 and less, exact from 27.5 on).
-constexpr uint32_t kXellLimitFrom = 30;
+// Below this many rendered frames per second XeLL's own limit is not reliable on Intel Arc. Measured on
+// an Arc 140V with 120 Hz: at 25 and less every rendered frame takes one refresh of the screen too long;
+// at 30 it did so for ten minutes and was exact later; at 36 it was a little too low at times.
+constexpr uint32_t kXellLimitFrom = 50;
 
 // Whether the bridge limits itself instead of XeLL. `images`: shown per rendered frame.
 constexpr bool limits_itself(uint32_t fps, uint32_t images) { return fps && fps < kXellLimitFrom * images; }
-static_assert(limits_itself(48, 2) && limits_itself(72, 3) && limits_itself(90, 4));
-static_assert(!limits_itself(60, 2) && !limits_itself(90, 3) && !limits_itself(120, 4) && !limits_itself(0, 4));
+static_assert(limits_itself(48, 2) && limits_itself(90, 3) && limits_itself(120, 4) && limits_itself(90, 2));
+static_assert(!limits_itself(120, 2) && !limits_itself(150, 3) && !limits_itself(240, 4) && !limits_itself(0, 4));
 
 // A frame limit of our own: wait() returns `images` / `fps` seconds after the time it returned before.
 class Limiter {
@@ -280,8 +281,8 @@ void Xefg::setLimit(uint32_t fps, uint32_t interpolated) {
     s.check("xellSetSleepMode", r);
     if (s.limitLines >= 40) return;
     ++s.limitLines;
-    if (s.ownLimit) say(s.log, "frame limit %u/s, by the mod: %.1f rendered/s are too few for XeLL's (rc %d)", fps,
-                        static_cast<double>(fps) / s.limitImages, r);
+    if (s.ownLimit) say(s.log, "frame limit %u/s, by the mod instead of XeLL: fewer than %u rendered/s (rc %d)", fps,
+                        kXellLimitFrom, r);
     else if (valid) say(s.log, "frame limit %u/s (rc %d)", fps, r);
     else if (fps) say(s.log, "frame limit %u ignored (allowed: 20 to 1000)", fps);
     else say(s.log, "frame limit off (rc %d)", r);

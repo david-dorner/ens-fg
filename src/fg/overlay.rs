@@ -430,9 +430,11 @@ fn blend(cmd: usize, ui_img: u64, layout: u32, screen_w: u32, screen_h: u32, rs:
     true
 }
 
-/// Swap-chain path: the game is about to transition `image` from `old` to PRESENT_SRC_KHR.
+/// Swap-chain path: the game is about to transition `image` from `old` to PRESENT_SRC_KHR. When its
+/// resolution is not the swap-chain's, the game does that with a smaller picture of its own too, and
+/// stretches it into the swap-chain image: the overlay belongs into the second one only.
 pub fn on_present_barrier(cmd: usize, image: u64, old: u32) {
-    if !visible() || old == 0 || !SWAP.has_dst.load(Relaxed) || DRAWN_UI.load(Relaxed) == FRAME_NO.load(Relaxed) {
+    if !visible() || old == 0 || !SWAP.has_dst.load(Relaxed) || DRAWN_UI.load(Relaxed) == FRAME_NO.load(Relaxed) || !super::hud::is_backbuffer(image) {
         return;
     }
     let (w, h) = SWAP.size();

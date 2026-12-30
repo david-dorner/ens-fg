@@ -12,11 +12,12 @@ version plus every version committed since the previous release tag
   needs no change of the mod.
 
 ### Fixed
-- XeSS FG on Intel Arc: a low "XeLL Frame Limit" was not reached (72 at 3x gave 60, for example). It
-  went wrong when the limit means fewer than about 27 rendered frames per second. Below 30 the mod now
+- XeSS FG on Intel Arc: a low "XeLL Frame Limit" was not always reached (72 at 3x gave 60, 90 at 3x
+  sometimes 73, for example). When the limit means fewer than 50 rendered frames per second, the mod now
   limits the frame rate itself instead of XeLL. Not tested on an Arc yet.
+- The FPS overlay was drawn twice, in two sizes, when the game stretches its picture to the screen.
 
-Thanks to Krizzel87 for measuring the frame limits on Intel Arc.
+Thanks to Krizzel87 for measuring the frame limits on Intel Arc and for the pictures.
 
 ## [1.4.0] - 2026-12-30
 
