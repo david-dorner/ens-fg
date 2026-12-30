@@ -54,6 +54,10 @@ Krizzel87 on an Intel Arc 140V. AMD cards are untested. Supports Enshrouded Stea
 without it. On other game builds, any hook whose code signature is no longer found disables
 only its own feature.
 
+OptiScaler: the mod starts and works with it installed, but the game can crash when OptiScaler's own menu is
+opened (Insert). OptiScaler draws it on the game's graphics queue, from the thread that presents, and with
+frame generation that is a thread of Streamline. `OverlayMenu=false` in `OptiScaler.ini` switches that menu off.
+
 ## How it works
 
 The game loads `vulkan-1.dll` from its own folder and takes only `vkGetInstanceProcAddr`

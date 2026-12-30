@@ -1,6 +1,14 @@
 # Changelog for the Nexus Mods page: one section per version, one line per entry, plain text.
 # .github/workflows/nexus.yml uploads the section of the released version.
 
+## 1.4.1
+Fixed: with XeSS FG on Intel Arc, low values of the "XeLL Frame Limit" were not always reached (72 at 3x gave 60). Below 50 rendered frames per second the mod now limits the frame rate itself. Not tested on an Arc yet, reports are welcome.
+Fixed: the FPS overlay was shown twice when the game runs below the resolution of the screen. Reports are welcome here too.
+Neural Rendering (DLSS 5): the menu row will also show on other RTX cards as soon as NVIDIA's file supports them. That is still only RTX 50 for now.
+FSR FG on Intel Arc is confirmed to work since 1.4.0.
+Known issue: with OptiScaler installed, the game can crash when you open OptiScaler's own menu (Insert). OverlayMenu=false in OptiScaler.ini switches that menu off.
+Thanks to Krizzel87 for the tests on Intel Arc, and to Bammerli13 for the OptiScaler log!
+
 ## 1.4.0
 New: DLSS 5 Neural Rendering on GeForce RTX 50 cards. An NVIDIA AI model reworks light, shading and surfaces of the finished picture. Off by default, in Settings > Graphics > Neural Rendering (DLSS 5).
 It has its own settings for intensity, structure, tone, characters and model, works with every upscaler and with or without frame generation, and leaves the HUD alone.

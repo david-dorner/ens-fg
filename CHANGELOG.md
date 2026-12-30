@@ -4,7 +4,7 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
-## [Unreleased]
+## [1.4.1] - 2026-12-30
 
 ### Changed
 - "Neural Rendering (DLSS 5)" is shown on every GeForce RTX card NVIDIA's `nvngx_dlssnr.dll` supports.
@@ -17,7 +17,12 @@ version plus every version committed since the previous release tag
   limits the frame rate itself instead of XeLL. Not tested on an Arc yet.
 - The FPS overlay was drawn twice, in two sizes, when the game stretches its picture to the screen.
 
-Thanks to Krizzel87 for measuring the frame limits on Intel Arc and for the pictures.
+### Known issues
+- With OptiScaler installed the game can crash when OptiScaler's own menu is opened (Insert). Everything
+  else works. `OverlayMenu=false` in `OptiScaler.ini` switches that menu off.
+
+Thanks to Krizzel87 for measuring the frame limits on Intel Arc and for the pictures, and to Bammerli13
+for the OptiScaler log.
 
 ## [1.4.0] - 2026-12-30
 
