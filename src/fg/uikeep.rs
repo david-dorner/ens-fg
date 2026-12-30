@@ -287,7 +287,7 @@ fn make_gpu(v: &Vk, family: u32) -> Option<Gpu> {
     let (ci, si, sb) = (gpu::DT_COMBINED, gpu::DT_STORAGE_IMAGE, gpu::DT_STORAGE_BUFFER);
     let mark = gpu::compute_pipeline(v, "UI on generated frames (find)", MARK_SPV, &[ci, ci, ci, si, si, sb, sb, si], 28, SLOTS as u32 + 1)?;
     let ring = gpu::make_ring(v, family, SLOTS + 1)?;
-    let sampler = gpu::make_sampler(v)?;
+    let sampler = gpu::make_sampler(v, false)?;
     // STORAGE; the lists also TRANSFER_DST | INDIRECT
     let tiles = gpu::make_buffer(v, MAX_TILES as u64 * 8, 0x20)?;
     let mut slots = Vec::new();

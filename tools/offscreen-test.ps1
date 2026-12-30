@@ -36,6 +36,9 @@ $cases = @(
     # the driver refuses a shader pipeline of FSR FG: the log names it, and the game goes on without
     @{ Name = "fsrfail"; Lane = 1; Uncounted = $true; Frames = 500; Ini = , "fg_backend=2"; Env = @{ ENS_FSR_FAIL = "1" }
         Want = "FSR:   it failed after", "FidelityFX Vulkan call: vkCreateComputePipelines .* -> -13"; Never = , "FSR: generating" }
+    # the driver refuses FSR FG's descriptor pool until it is a 64th of the size (Intel Arc refuses the full one)
+    @{ Name = "fsrpool"; Lane = 1; Frames = 700; Ini = , "fg_backend=2"; Env = @{ ENS_POOL_FAIL = "6"; RESIZE = "300" }
+        Want = "FSR: the driver refused the descriptor pool .* 1/64 of it works", "FSR: generating \(frame 32" }
     # the driver scales every other swap-chain up to the window, as in the game's fullscreen
     @{ Name = "scaling"; Lane = 1; Frames = 1500; Ini = "fg_backend=2", "fg_test_cycle=310"; Env = @{ SCALING = "1"; RESIZE = "70" }
         Want = , "FSR: generating \(frame 32"; Out = "rebuilt \d\d times" }
@@ -70,6 +73,19 @@ $cases = @(
     @{ Name = "metered"; Lane = 2; Frames = 260; Ini = "fg_backend=1", "fg_mode=5"; Mode = "hdr", "rgba"; Env = @{ FRAME_MS = "27"; ENS_METERING = "1" }
         Want = "presented/frame=5", "flip metering", $uiAll }
     @{ Name = "xesshdr"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=2"; Mode = "hdr", "rgba"; Want = , $x2 }
+    # DLSS 5 Neural Rendering (RTX 50 and newer): the program draws like the game (GAME=1); "change" compares
+    # its last picture with the one without it
+    @{ Name = "nrsdr"; Lane = 2; Frames = 300; Ini = "fg_backend=0", "neural_rendering=1"; Mode = "sdr", "none"; Env = @{ GAME = "1"; PAN = "2" }
+        Want = "NR: DLSS 5 Neural Rendering runs: picture 1280x720 format 44", "NR: 120 pictures done, 0 without"; Out = "change: ([1-9]|0\.[1-9])" }
+    @{ Name = "nrhdr"; Lane = 3; Frames = 300; Ini = "fg_backend=0", "neural_rendering=1"; Mode = "hdr", "none"; Env = @{ GAME = "1"; PAN = "2"; HALF = "1" }
+        Want = "NR: DLSS 5 Neural Rendering runs: picture 1280x720 format 97, depth 640x360", "NR: 120 pictures done, 0 without"; Out = "change: ([1-9]|0\.[1-9])" }
+    # nothing of the network shown: the picture is the game's own
+    @{ Name = "nrzero"; Lane = 2; Frames = 200; Ini = "fg_backend=0", "neural_rendering=1", "nr_intensity=0"; Mode = "hdr", "none"; Env = @{ GAME = "1" }
+        Want = , "NR: 120 pictures done"; Out = "change: 0\.\d+ of 1023, at most [01]\b" }
+    @{ Name = "nroff"; Lane = 3; Frames = 200; Ini = , "fg_backend=0"; Mode = "hdr", "none"; Env = @{ GAME = "1" }; Never = , "NR: "; Out = "change: 0\.\d+ of 1023, at most [01]\b" }
+    # with every frame generation, which gets the reworked picture without UI
+    @{ Name = "nrfg"; Lane = 1; Frames = 1500; Ini = "fg_backend=1", "fg_mode=2", "fg_test_cycle=200", "neural_rendering=1"; Mode = "sdr", "none"; Env = @{ GAME = "1"; RESIZE = "330"; FLIP = "710" }
+        Want = "NR: DLSS 5 Neural Rendering runs", "SDR: hud-less image copied", "FG: state rc=0 .*presented/frame=2", "FSR: generating \(frame 32", "hud-less target .* format 64" }
     @{ Name = "bridge"; Lane = 1; Exe = "present_test.exe"; Args = "10de 1 160 1 hdr,flip"; Ini = "fg_backend=3", "fg_mode=4", "xess_fg_unlocker=1", "fg_test_cycle=160"; Out = "all steps passed" }
 )
 # in every case but "off"; the summary counts the frames whoever showed them
@@ -109,7 +125,7 @@ function Start-Case($c) {
     $i.UseShellExecute = $false
     $i.CreateNoWindow = $true
     $i.RedirectStandardOutput = $true
-    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP", "FRAME_MS", "ENS_METERING", "ENS_LOST", "SCALING", "DRAG", "SAMENAME", "WINFIRST", "ENS_FSR_FAIL") { $i.EnvironmentVariables.Remove($k) }
+    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP", "FRAME_MS", "ENS_METERING", "ENS_LOST", "SCALING", "DRAG", "SAMENAME", "WINFIRST", "ENS_FSR_FAIL", "GAME", "HALF", "PAN", "MVX", "PIC", "ENS_POOL_FAIL") { $i.EnvironmentVariables.Remove($k) }
     if ($c.Env) { foreach ($k in $c.Env.Keys) { $i.EnvironmentVariables[$k] = $c.Env[$k] } }
     $c.Process = [System.Diagnostics.Process]::Start($i)
     $c.Text = $c.Process.StandardOutput.ReadToEndAsync()

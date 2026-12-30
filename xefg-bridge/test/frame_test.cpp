@@ -11,6 +11,9 @@
 //   DRAG=1: Windows shows nothing while a swap-chain is made, as when the window is dragged to a screen
 //     with another scaling (the game makes it inside a window message); refused creates are repeated
 //   FAULT=1: when the graphics card stops with an error, says at which address, and who had it
+//   GAME=1: the picture reaches the back buffer as in the game: SDR a HUD pass that loads it, HDR a compute
+//     composite; the last one is read back and compared with what the game alone would show. PIC=<raw RGBA
+//     file, 2560x1440>: with that picture. HALF=1: depth and motion vectors in half the size
 //   SHOTS=n: photos of the window while it runs (<out.bmp>.shots: frame number, then the pixels)
 #include <algorithm>
 #include <execution>
@@ -30,6 +33,9 @@
 #include <vector>
 #include <cstring>
 #include <cstdlib>
+static const uint32_t COMPOSITE[] = {
+#include "composite.h"
+};
 #define FNS(X)                                                                                                        \
   X(vkEnumeratePhysicalDevices)                                                                                       \
   X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) \
@@ -42,7 +48,11 @@
                               X(vkDeviceWaitIdle) X(vkQueueWaitIdle) X(vkCreateSemaphore) X(vkCreateSwapchainKHR)     \
                                   X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR) X(vkQueuePresentKHR)            \
                                       X(vkDestroyDevice) X(vkDestroyImage) X(vkDestroyImageView) X(vkFreeMemory)      \
-                                          X(vkDestroySwapchainKHR) X(vkDestroySurfaceKHR) X(vkDestroyInstance)
+                                          X(vkDestroySwapchainKHR) X(vkDestroySurfaceKHR) X(vkDestroyInstance)      \
+  X(vkCreateShaderModule) X(vkCreateDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkCreateComputePipelines)        \
+      X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateSampler)              \
+          X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdDispatch) X(vkCmdBeginRendering) X(vkCmdEndRendering) \
+              X(vkCmdCopyImageToBuffer)
 #define D(n) static PFN_##n n;
 FNS(D)
 static void die(const char* w, long c) {
@@ -228,6 +238,12 @@ static uint32_t enc(const float c[3]) {  // to back-buffer texel
   };
   return e(c[2]) | e(c[1]) << 8 | e(c[0]) << 16 | 255u << 24;
 }
+static uint16_t to_half(float f) {
+  uint32_t x;
+  memcpy(&x, &f, 4);
+  const int e = (int)(x >> 23 & 255) - 112;
+  return e <= 0 ? 0 : e >= 31 ? 0x7bff : (uint16_t)(e << 10 | (x >> 13 & 1023));
+}
 static void barrier(VkCommandBuffer c, VkImage i, VkImageLayout a, VkImageLayout b,
                     VkImageAspectFlags as = VK_IMAGE_ASPECT_COLOR_BIT) {
   VkImageMemoryBarrier m{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -358,6 +374,7 @@ int main(int c, char** v) {
   const int N = atoi(v[5]);
   const float STEP = getenv("STEP") ? (float)atof(getenv("STEP")) : 10;
   const int PAN = getenv("PAN") ? atoi(getenv("PAN")) : 0;
+  const float MVX = getenv("MVX") ? (float)atof(getenv("MVX")) : (float)PAN;  // wrong motion vectors on purpose
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   // as with Kiln while OptiScaler has loaded Windows' Vulkan already; the game asks by name
   if (getenv("WINFIRST") && !LoadLibraryExA("vulkan-1.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32)) die("WINFIRST", GetLastError());
@@ -404,6 +421,7 @@ int main(int c, char** v) {
   if (getenv("WORKER") && !worker) die("no third queue family", families);
   VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   f13.synchronization2 = 1;
+  f13.dynamicRendering = 1;
   VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
   f12.timelineSemaphore = 1;
   f12.bufferDeviceAddress = 1;
@@ -464,7 +482,65 @@ int main(int c, char** v) {
   VkBool32 sup;
   vkGetPhysicalDeviceSurfaceSupportKHR(pd, 0, su, &sup);
   VkFormat bf = hdr ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_B8G8R8A8_UNORM;
-  Img hud{}, ui{}, al{}, dep{}, mv{};
+  Img hud{}, ui{}, al{}, dep{}, mv{}, lin{};
+  static const bool GAME = getenv("GAME"), HALF = getenv("HALF");
+  VkImageView bv[16]{};
+  auto buffer = [&](VkDeviceSize size, VkBufferUsageFlags usage, void** mapped) {
+    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, size, usage};
+    VkBuffer b;
+    VK(vkCreateBuffer(dev, &bc, 0, &b));
+    VkMemoryRequirements br;
+    vkGetBufferMemoryRequirements(dev, b, &br);
+    VkMemoryAllocateInfo ba{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, br.size, memtype(br.memoryTypeBits, 6)};
+    VkDeviceMemory bm;
+    VK(vkAllocateMemory(dev, &ba, 0, &bm));
+    VK(vkBindBufferMemory(dev, b, bm, 0));
+    VK(vkMapMemory(dev, bm, 0, VK_WHOLE_SIZE, 0, mapped));
+    return b;
+  };
+  // GAME, HDR: the composite pass
+  struct Constants {
+    int32_t primaries, transfer;
+    float paper, clamp;
+    uint32_t w, h;
+    float iw, ih;
+    uint32_t flags, unused[3];
+  };
+  VkPipelineLayout cpl{};
+  VkPipeline cpipe{};
+  VkDescriptorSet cset[16]{};
+  VkBuffer cbuf{};
+  uint8_t* cmap{};
+  if (GAME) {
+    VkSamplerCreateInfo sc{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sc.magFilter = sc.minFilter = VK_FILTER_LINEAR;
+    sc.addressModeU = sc.addressModeV = sc.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler sm;
+    VK(vkCreateSampler(dev, &sc, 0, &sm));
+    const VkDescriptorType ty[] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER};
+    VkDescriptorSetLayoutBinding lb[5]{};
+    VkDescriptorPoolSize ps[5];
+    for (uint32_t i = 0; i < 5; ++i) lb[i] = {i, ty[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, i == 4 ? &sm : 0}, ps[i] = {ty[i], 16};
+    VkDescriptorSetLayoutCreateInfo lc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, 0, 0, 5, lb};
+    VkDescriptorSetLayout sl;
+    VK(vkCreateDescriptorSetLayout(dev, &lc, 0, &sl));
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, 0, 0, 1, &sl};
+    VK(vkCreatePipelineLayout(dev, &pl, 0, &cpl));
+    VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, 0, 0, sizeof COMPOSITE, COMPOSITE};
+    VkShaderModule sh;
+    VK(vkCreateShaderModule(dev, &mc, 0, &sh));
+    VkComputePipelineCreateInfo pc{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    pc.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_COMPUTE_BIT, sh, "main"};
+    pc.layout = cpl;
+    VK(vkCreateComputePipelines(dev, 0, 1, &pc, 0, &cpipe));
+    VkDescriptorPoolCreateInfo dc{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, 0, 0, 16, 5, ps};
+    VkDescriptorPool dp;
+    VK(vkCreateDescriptorPool(dev, &dc, 0, &dp));
+    std::vector<VkDescriptorSetLayout> sls(16, sl);
+    VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 0, dp, 16, sls.data()};
+    VK(vkAllocateDescriptorSets(dev, &da, cset));
+    cbuf = buffer(1024, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, (void**)&cmap);
+  }
   VkSwapchainKHR sw{};
   VkImage bb[16];
   int rebuilt = 0;
@@ -478,19 +554,26 @@ int main(int c, char** v) {
   auto rebuild = [&](int w, int h) {
     if (drag) vkQueueWaitIdle(q);  // like the game
     else vkDeviceWaitIdle(dev);
-    for (Img* g : {&hud, &ui, &al, &dep, &mv})
+    for (Img* g : {&hud, &ui, &al, &dep, &mv, &lin})
       if (g->i) {
         vkDestroyImageView(dev, g->v, 0);
         vkDestroyImage(dev, g->i, 0);
         vkFreeMemory(dev, g->m, 0);
+        *g = {};
       }
+    for (auto& i : bv)
+      if (i) vkDestroyImageView(dev, i, 0), i = 0;
     const bool scaled = SCALING && rebuilt % 2 == 1;
     if (!scaled && (w != W || h != H)) SetWindowPos(hw, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     W = w;
     H = h;
     bf = hdr ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_B8G8R8A8_UNORM;
-    hud = image(bf, 0xf), ui = image(VK_FORMAT_R8G8B8A8_UNORM, 0x1f), al = image(VK_FORMAT_R8_UNORM, 0xf),
+    hud = image(bf, 0xf), ui = image(VK_FORMAT_R8G8B8A8_UNORM, 0x1f), al = image(VK_FORMAT_R8_UNORM, 0xf);
+    if (GAME && hdr) lin = image(VK_FORMAT_R16G16B16A16_SFLOAT, 0xf);
+    if (HALF) W /= 2, H /= 2;
     dep = image(VK_FORMAT_D32_SFLOAT, 0x27, true), mv = image(VK_FORMAT_R16G16_SFLOAT, 0xf);
+    W = w;
+    H = h;
     if (oldfirst && sw) {
       vkDestroySwapchainKHR(dev, sw, 0);
       sw = 0;
@@ -502,7 +585,7 @@ int main(int c, char** v) {
     ci.imageColorSpace = hdr ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     ci.imageExtent = {(uint32_t)W, (uint32_t)H};
     ci.imageArrayLayers = 1;
-    ci.imageUsage = 0x1e;
+    ci.imageUsage = GAME ? 0x1f : 0x1e;
     ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     ci.presentMode = drag ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
@@ -540,6 +623,19 @@ int main(int c, char** v) {
     VK(vkGetSwapchainImagesKHR(dev, sw, &n, 0));
     VK(vkGetSwapchainImagesKHR(dev, sw, &n, bb));
     ++rebuilt;
+    for (uint32_t i = 0; GAME && i < n; ++i) {
+      VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 0, 0, bb[i], VK_IMAGE_VIEW_TYPE_2D, bf, {}, {1, 0, 1, 0, 1}};
+      VK(vkCreateImageView(dev, &vc, 0, &bv[i]));
+      if (!hdr) continue;
+      const Constants k{1, 2, 200, 1, (uint32_t)W, (uint32_t)H, 1.f / W, 1.f / H, 1};
+      memcpy(cmap + 256, &k, sizeof k);  // used with a dynamic offset, like the game's
+      VkDescriptorBufferInfo b{cbuf, 0, sizeof k};
+      VkDescriptorImageInfo in[3] = {{0, lin.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {0, ui.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {0, bv[i], VK_IMAGE_LAYOUT_GENERAL}};
+      VkWriteDescriptorSet ws[4]{};
+      const VkDescriptorType ty[] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+      for (uint32_t j = 0; j < 4; ++j) ws[j] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 0, cset[i], j, 0, 1, ty[j], j ? &in[j - 1] : 0, j ? 0 : &b, 0};
+      vkUpdateDescriptorSets(dev, 4, ws, 0, 0);
+    }
   };
   rebuild(W, H);
   rebuilt = 0;
@@ -574,6 +670,20 @@ int main(int c, char** v) {
   const int W0 = W, H0 = H, SW = W + 1400;
   scene.resize(SW * H * 3);
   std::vector<uint32_t> henc(SW * H);
+  std::vector<uint8_t> pic;
+  if (getenv("PIC")) {
+    pic.resize(2560 * 1440 * 4);
+    FILE* f = fopen(getenv("PIC"), "rb");
+    if (!f || fread(pic.data(), 1, pic.size(), f) != pic.size()) die("PIC", 0);
+    fclose(f);
+  }
+  uint16_t* half = 0;
+  uint32_t* back = 0;
+  VkBuffer hbuf{}, rbuf{};
+  if (GAME) {
+    hbuf = buffer((VkDeviceSize)W * H * 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, (void**)&half);
+    rbuf = buffer((VkDeviceSize)W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, (void**)&back);
+  }
   auto paint = [&] {
     for (int y = 0; y < H0; ++y)
       for (int x = 0; x < SW; ++x) {
@@ -584,6 +694,12 @@ int main(int c, char** v) {
         s[0] = k * t * 0.5f;
         s[1] = k * t;
         s[2] = k * t * 0.4f;
+        if (!pic.empty())
+          for (int j = 0; j < 3; ++j) {
+            const int a = (y * 2 % 1440 * 2560 + x * 2 % 2560) * 4 + j;
+            s[j] = s2l[(pic[a] + pic[a + 4] + pic[(a + 2560 * 4) % pic.size()] + pic[(a + 2561 * 4) % pic.size()]) / 4];
+            if (hdr) s[j] += 4 * fmaxf(s[j] - 120, 0);
+          }
         henc[y * SW + x] = enc(s);
       }
   };
@@ -691,8 +807,19 @@ int main(int c, char** v) {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     vkBeginCommandBuffer(cb, &bi);
     const auto U = VK_IMAGE_LAYOUT_UNDEFINED, G = VK_IMAGE_LAYOUT_GENERAL;
+    barrier(cb, mv.i, U, G);
+    barrier(cb, dep.i, U, G, VK_IMAGE_ASPECT_DEPTH_BIT);
+    VkClearColorValue z{};
+    z.float32[0] = MVX / W;
+    VkImageSubresourceRange ra{1, 0, 1, 0, 1}, rd{2, 0, 1, 0, 1};
+    vkCmdClearColorImage(cb, mv.i, G, &z, 1, &ra);
+    VkClearDepthStencilValue dv{0.01f, 0};
+    vkCmdClearDepthStencilImage(cb, dep.i, G, &dv, 1, &rd);
+    barrier(cb, mv.i, G, G);
+    barrier(cb, dep.i, G, G, VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (T_in) T_in((uint64_t)dep.i, (uint64_t)dep.v, dep.f, (uint64_t)mv.i, (uint64_t)mv.v, mv.f, HALF ? W / 2 : W, HALF ? H / 2 : H);
     VkImage dst[] = {bb[ix], hud.i, ui.i, al.i};
-    for (int j = 0; j < 4; ++j) {
+    for (int j = GAME; j < 4; ++j) {
       barrier(cb, dst[j], U, G);
       VkBufferImageCopy r{};
       r.bufferOffset = (VkDeviceSize)W * H * 4 * j;
@@ -701,20 +828,58 @@ int main(int c, char** v) {
       vkCmdCopyBufferToImage(cb, buf, dst[j], G, 1, &r);
       barrier(cb, dst[j], G, j ? G : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
-    barrier(cb, mv.i, U, G);
-    barrier(cb, dep.i, U, G, VK_IMAGE_ASPECT_DEPTH_BIT);
-    VkClearColorValue z{};
-    z.float32[0] = (float)PAN / W;
-    VkImageSubresourceRange ra{1, 0, 1, 0, 1}, rd{2, 0, 1, 0, 1};
-    vkCmdClearColorImage(cb, mv.i, G, &z, 1, &ra);
-    VkClearDepthStencilValue dv{0.01f, 0};
-    vkCmdClearDepthStencilImage(cb, dep.i, G, &dv, 1, &rd);
-    barrier(cb, mv.i, G, G);
-    barrier(cb, dep.i, G, G, VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (GAME) {
+      const auto RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, CA = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      VkBufferImageCopy r{};
+      r.imageSubresource = {1, 0, 0, 1};
+      r.imageExtent = {(uint32_t)W, (uint32_t)H, 1};
+      VkClearColorValue none{};
+      const VkImageSubresourceRange all{1, 0, 1, 0, 1};
+      barrier(cb, bb[ix], U, G);
+      if (hdr) {
+        std::for_each(std::execution::par, rows.begin(), rows.begin() + H, [&](int y) {
+          for (int i = y * W; i < (y + 1) * W; ++i)
+            for (int j = 0; j < 4; ++j) {
+              const float l = j == 3 ? 1 : scene[(y * SW + i - y * W + px_) * 3 + j] / 200;
+              half[i * 4 + j] = to_half(l <= 0.0031308f ? l * 12.92f : 1.055f * powf(l, 1 / 2.4f) - 0.055f);
+            }
+        });
+        barrier(cb, lin.i, U, G);
+        vkCmdCopyBufferToImage(cb, hbuf, lin.i, G, 1, &r);
+        barrier(cb, lin.i, G, RO);
+        vkCmdClearColorImage(cb, ui.i, G, &none, 1, &all);
+        barrier(cb, ui.i, G, RO);
+        const uint32_t at = 256;
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cpipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cpl, 0, 1, &cset[ix], 1, &at);
+        vkCmdDispatch(cb, (W + 7) / 8, (H + 7) / 8, 1);
+        barrier(cb, bb[ix], G, G);
+      } else {
+        r.bufferOffset = (VkDeviceSize)W * H * 4;  // the picture without UI
+        vkCmdCopyBufferToImage(cb, buf, bb[ix], G, 1, &r);
+        barrier(cb, bb[ix], G, CA);
+        VkRenderingAttachmentInfo at{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        at.imageView = bv[ix];
+        at.imageLayout = CA;
+        at.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {(uint32_t)W, (uint32_t)H}};
+        ri.layerCount = ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &at;
+        vkCmdBeginRendering(cb, &ri);
+        vkCmdEndRendering(cb);
+        barrier(cb, bb[ix], CA, G);
+      }
+      if (fr == N - 1) {
+        r.bufferOffset = 0;
+        vkCmdCopyImageToBuffer(cb, bb[ix], G, rbuf, 1, &r);
+      }
+      barrier(cb, bb[ix], G, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
     if (T_hud && tag != "none")
       T_hud(cb, (uint64_t)hud.i, (uint64_t)hud.v, bf, G, tag == "rgba" ? (uint64_t)ui.i : 0,
             tag == "rgba" ? (uint64_t)ui.v : 0, W, H);
-    if (T_in) T_in((uint64_t)dep.i, (uint64_t)dep.v, dep.f, (uint64_t)mv.i, (uint64_t)mv.v, mv.f, W, H);
     VK(vkEndCommandBuffer(cb));
     VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo sb{VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 1, &acq[fr % 4], &st, 1, &cb, 1, &don[ix % 8]};
@@ -724,6 +889,20 @@ int main(int c, char** v) {
     vkQueueWaitIdle(q);
     if (pr_ < 0) last = pr_;
     if (pr_ < 0 && pr_ != VK_ERROR_OUT_OF_DATE_KHR) die("present", pr_);
+    if (GAME && fr == N - 1) {
+      const int bits = hdr ? 10 : 8;
+      double sum = 0;
+      int most = 0;
+      for (int i = 0; i < W * H; ++i)
+        for (int j = 0; j < 3; ++j) {
+          const int a = back[i] >> (bits * j) & ((1 << bits) - 1), b = map[W * H + i] >> (bits * j) & ((1 << bits) - 1), d = abs(a - b);
+          sum += d;
+          most = d > most ? d : most;
+        }
+      printf("change: %.2f of %d, at most %d\n", sum / (W * H * 3.0), (1 << bits) - 1, most);
+      if (FILE* f = fopen((out + ".raw").c_str(), "wb")) fwrite(back, 4, W * H, f), fclose(f);
+      if (FILE* f = fopen((out + ".game.raw").c_str(), "wb")) fwrite(map + W * H, 4, W * H, f), fclose(f);
+    }
   }
   stop = true;
   shooter.join();

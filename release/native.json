@@ -3,7 +3,7 @@
   "id": "enshrouded-frame-gen",
   "name": "EnshroudedFrameGen",
   "version": "@VERSION@",
-  "description": "Frame generation (DLSS FG 2x-6x, FSR FG 2x, XeSS FG 2x-6x), DLSS preset selection and an FPS overlay. Settings > Graphics.",
+  "description": "Frame generation (DLSS FG 2x-6x, FSR FG 2x, XeSS FG 2x-6x), DLSS 5 Neural Rendering, DLSS preset selection and an FPS overlay. Settings > Graphics.",
   "license": "MIT",
   "url": "https://github.com/david-dorner/ens-fg",
   "side": "client",

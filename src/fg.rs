@@ -13,6 +13,7 @@
 //!   * the multiplier (menu / hotkey, default F10), automatically off whenever the frame had no
 //!     usable inputs (menus, loading) and around swap-chain re-creation
 //!   * HUD-less colour + UI tags (fg/hud.rs) and the FPS overlay (fg/overlay.rs)
+//!   * DLSS 5 Neural Rendering on the picture without HUD (fg/nr.rs), also without frame generation
 //!   * Vulkan image facts SL needs for tagging (usage / flags / mips / layers from
 //!     vkCreateImage, current layout from the game's pipeline barriers)
 //!
@@ -31,6 +32,7 @@ mod gpu;
 mod hud;
 mod images;
 mod matrix;
+pub mod nr;
 pub mod overlay;
 pub mod realsc;
 pub(crate) mod reflex;
@@ -512,6 +514,7 @@ unsafe extern "system" fn w_destroy_device(dev: usize, alloc: *const c_void) {
         return;
     }
     let _ = catch_unwind(|| fsr::flush_retired("the game destroys its device"));
+    let _ = catch_unwind(nr::device_gone);
     let _ = catch_unwind(|| shutdown_streamline(dev));
     // handle values of this device are meaningless from now on (and may come back on a new one)
     let _ = catch_unwind(|| {
@@ -614,6 +617,7 @@ pub fn wants_inputs() -> bool {
     ACTIVE.load(Relaxed)
 }
 pub fn push_inputs(i: Inputs) {
+    nr::push_inputs(&i);
     if let Ok(mut q) = QUEUE.lock() {
         q.push_back(i);
         while q.len() > 4 {
@@ -655,6 +659,7 @@ pub(crate) fn forget_texture(handle: u64) {
             }
         }
         fsr::forget_texture(handle);
+        nr::forget_texture(handle);
     });
 }
 

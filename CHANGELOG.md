@@ -4,6 +4,27 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.4.0] - 2026-12-30
+
+### Added
+- DLSS 5 Neural Rendering: an NVIDIA AI model that reworks light, shading and surfaces of the finished
+  picture. New row "Neural Rendering (DLSS 5)" in Settings > Graphics on GeForce RTX 50, off by default,
+  with rows for Intensity, Structure, Tone, Auto Mask, Character and Model while it is on. It works
+  with every anti-aliasing mode and upscaler, with or without frame generation, and does not touch the
+  HUD. It costs about 3 - 4 ms per frame at 2560x1440 on an RTX 5080. Tested in the game with HDR off;
+  with HDR on only outside the game so far.
+- `ens-fg.log` says why the HUD is not separated with HDR on.
+
+### Fixed
+- FSR FG did not start on Intel Arc: Intel's driver refuses the very large descriptor pool AMD's library
+  asks for. The mod asks for a smaller one then. Not yet confirmed on an Arc card.
+
+### Changed
+- The download is much larger (about 264 MB instead of 79 MB): NVIDIA's file for Neural Rendering,
+  `nvngx_dlssnr.dll`, has 266 MB. Deleting it from the mod folder only removes this feature.
+
+Thanks to Krizzel87 for the logs from the Intel Arc.
+
 ## [1.3.2] - 2026-12-30
 
 ### Fixed

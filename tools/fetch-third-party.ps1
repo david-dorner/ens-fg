@@ -9,6 +9,10 @@ $tp = Join-Path (Split-Path $PSScriptRoot -Parent) "third_party"
 $streamlineZip = "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip"
 $mfgUnlockerZip = "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.1/MFGUnlocker-v1.8.1.zip"
 $mfgUnlockerZipSha256 = "76c935760981f9870f63d5d0295ae75d4eeb69c97ccc6bdfc32fcdfab414fd1a"
+# RTX Remix's zip is far larger than the one file needed from it: only that file's compressed bytes
+# are requested (where they start in the zip, how many they are)
+$remixZip = "https://github.com/NVIDIAGameWorks/rtx-remix/releases/download/remix-1.6.1/rtx-remix-for-x64-games-release-remix-1.6.1.zip"
+$remixPart = 313080778, 188402948
 $sources = [ordered]@{
     "sl.interposer.dll"                     = "zip:bin/x64/sl.interposer.dll"
     "sl.common.dll"                         = "zip:bin/x64/sl.common.dll"
@@ -18,6 +22,7 @@ $sources = [ordered]@{
     "NvLowLatencyVk.dll"                    = "zip:bin/x64/NvLowLatencyVk.dll"
     "nvngx_dlss.dll"                        = "https://github.com/NVIDIA/DLSS/raw/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll"
     "nvngx_dlssg.dll"                       = "https://github.com/NVIDIA/DLSS/raw/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlssg.dll"
+    "nvngx_dlssnr.dll"                      = "remixzip:nvngx_dlssnr.dll"
     "amd_fidelityfx_loader_vk.dll"          = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_vk.dll"
     "amd_fidelityfx_framegeneration_vk.dll" = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_vk.dll"
     "libxess_fg.dll"                        = "https://github.com/intel/xess/raw/de0fb9c1c510661c571164e1418ceca8101dab69/bin/libxess_fg.dll"
@@ -81,9 +86,21 @@ try {
             }
         } finally { $zip.Dispose() }
     }
+    foreach ($file in $missing | Where-Object { $sources[$_].StartsWith("remixzip:") }) {
+        Write-Host "Downloading $file out of $remixZip"
+        $request = [System.Net.HttpWebRequest]::Create($remixZip)
+        $request.AddRange([long]$remixPart[0], [long]($remixPart[0] + $remixPart[1] - 1))
+        $answer = $request.GetResponse()
+        $to = [System.IO.File]::Create((Join-Path $tmp $file))
+        try {
+            if ([int]$answer.StatusCode -ne 206) { throw "$remixZip`: the server sent the whole file, not the part asked for" }
+            $from = New-Object System.IO.Compression.DeflateStream($answer.GetResponseStream(), [System.IO.Compression.CompressionMode]::Decompress)
+            $from.CopyTo($to)
+        } finally { $to.Dispose(); $answer.Dispose() }
+    }
     foreach ($file in $missing) {
         $out = Join-Path $tmp $file
-        if (-not $sources[$file].StartsWith("zip:") -and -not $sources[$file].StartsWith("mfgzip:")) {
+        if ($sources[$file].StartsWith("https:")) {
             Write-Host "Downloading $($sources[$file])"
             Invoke-WebRequest -Uri $sources[$file] -OutFile $out -UseBasicParsing
         }

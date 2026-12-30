@@ -1,10 +1,12 @@
 # ens-fg: Frame Generation for Enshrouded
 
-**EnshroudedFrameGen** adds frame generation and a DLSS preset selector to Enshrouded's own
+**EnshroudedFrameGen** adds frame generation, DLSS 5 Neural Rendering and a DLSS preset selector to Enshrouded's own
 graphics menu:
 
 - **Frame Generation**: Off / **DLSS FG** (NVIDIA, 2x–6x) / **FSR FG** (AMD FidelityFX, 2x)
   / **XeSS FG** (Intel, 2x; 2x–4x on Arc)
+- **Neural Rendering (DLSS 5)**: an NVIDIA AI model reworks light, shading and surfaces of the picture
+  (RTX 50), with settings for its strength
 - **DLSS Preset**: Auto / M / L / K / J, applied instantly
 - **FPS overlay** (F9): game fps / shown fps
 
@@ -38,6 +40,7 @@ To uninstall, delete `Mods\EnshroudedFrameGen` and `vulkan-1.dll`.
 | XeSS FG 2x | a graphics card with Direct3D 12 |
 | XeSS FG 3x–4x | Intel Arc; other cards with the experimental XeSS FG unlocker (untested on AMD) |
 | XeSS FG 5x–6x | the experimental XeSS FG unlocker (not on Intel cards; untested on AMD) |
+| Neural Rendering | GeForce RTX 50 series, recent NVIDIA driver |
 | DLSS Preset | any GeForce RTX card with DLSS or DLAA selected in the game |
 
 The unlockers are switches in the graphics menu, off by default, and work without a restart:
@@ -82,6 +85,13 @@ swap-chain image. The mod copies that image before the first render pass that dr
 each frame, so the copy holds the finished scene without the HUD. Switching HDR in the game
 re-creates the swap chain, and the mod picks the matching path from its colour space.
 
+DLSS 5 Neural Rendering is NGX feature 18 (`nvngx_dlssnr.dll`), used through the NGX core of the
+NVIDIA driver. It gets the finished scene without the HUD plus the depth and motion vectors the game
+makes for its upscaler, at the same two places: with HDR off the swap-chain image right before the
+first UI pass, with HDR on the scene image the game's final composite reads. The network expects an
+ordinary 0..1 picture, so in HDR two small compute shaders convert the scene and put the network's
+change back onto the original.
+
 All entry points catch panics. On any failure the mod falls back to plain pass-through, and
 the game keeps running.
 
@@ -99,11 +109,12 @@ the game keeps running.
 | `src/fg/xefg.rs` | XeSS FG: loads the bridge, hands it each frame's inputs |
 | `src/fg/gpu.rs` | small Vulkan helper layer (images, pipelines, descriptors, command ring) |
 | `src/fg/hud.rs` | HDR: HUD-less colour + UI inputs by replaying the game's composite pass |
+| `src/fg/nr.rs` | DLSS 5 Neural Rendering: settings, NGX feature, SDR and HDR paths |
 | `src/fg/realsc.rs` | book-keeping of the real swap-chains Streamline and FidelityFX create |
 | `src/fg/reflex.rs` | hands NVIDIA Reflex between the game and Streamline |
 | `src/fg/uikeep.rs` | DLSS FG: where a panel or list changes, generated frames get the UI of the real frame |
 | `src/fg/overlay.rs` | FPS overlay |
-| `src/game.rs` | exe hooks: camera, upscaler inputs, Frame Generation menu rows, VSync lock |
+| `src/game.rs` | exe hooks: camera, upscaler inputs, Frame Generation and Neural Rendering menu rows, VSync lock |
 | `src/dlss.rs` | DLSS Preset row, NGX preset hints, instant re-create, NGX search path for the mod folder |
 | `src/gpu.rs` | GeForce generation of the installed cards and of the one the game uses |
 | `src/mfg.rs` | MFG-Unlocker companion for RTX 20 / 30 / 40: checks, loading, multiplier limits, runtime check |
@@ -111,7 +122,7 @@ the game keeps running.
 | `xefg-bridge/` | XeSS FG output in C++: shared images, Direct3D 12 swap chain, Intel's XeSS FG and XeLL. `test/` holds the programs that run it without the game |
 | `src/patch.rs` | call-site redirection, game build detection, signature search |
 | `src/layout.rs` | per game build: code addresses, byte signatures and offsets |
-| `shaders/` | `mv_convert.comp`, `overlay_blend.comp`, `ui_mark.comp`, `ui_put.comp` and their compiled `.spv` (embedded at build time) |
+| `shaders/` | `mv_convert.comp`, `overlay_blend.comp`, `ui_mark.comp`, `ui_put.comp`, `nr_encode.comp`, `nr_decode.comp` and their compiled `.spv` (embedded at build time) |
 | `third_party/` | `SHA256SUMS`, licenses, upstream source list and [MFG-Unlocker patch note](third_party/MFG-Unlocker-PATCH.md); DLLs are downloaded, not committed |
 | `release/README.txt` | user guide shipped in the zip |
 | `docs/MFG-UNLOCKER.md` | how MFG-Unlocker is integrated, log lines, failure handling |
@@ -159,6 +170,7 @@ The release zip contains NVIDIA/AMD/Intel redistributables checked against
 - NVIDIA Streamline SDK 2.14.16 (`sl.interposer`, `sl.common`, `sl.dlss_g`, `sl.pcl`, `sl.reflex`,
   `NvLowLatencyVk`)
 - NVIDIA DLSS SDK 310.9.16 (`nvngx_dlss`, `nvngx_dlssg`)
+- NVIDIA DLSS 5 Neural Rendering 310.9.16 (`nvngx_dlssnr`), from NVIDIA RTX Remix 1.6.1
 - AMD FidelityFX SDK 2.4.0 (`amd_fidelityfx_loader_vk`, `amd_fidelityfx_framegeneration_vk`)
 - Intel XeSS SDK (`libxess_fg` 1.3.1, `libxell` 1.3.2)
 - MFG-Unlocker v1.8.1: official DLL SHA-256 `9e2173a1...1e8fa7`; packaged integration

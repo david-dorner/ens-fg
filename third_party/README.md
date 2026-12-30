@@ -16,6 +16,7 @@ reason.
 |---|---|
 | `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.pcl.dll`, `sl.reflex.dll`, `NvLowLatencyVk.dll` | NVIDIA Streamline SDK v2.14.16, `bin/x64` of https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip |
 | `nvngx_dlss.dll`, `nvngx_dlssg.dll` | NVIDIA DLSS SDK v310.9.16, https://github.com/NVIDIA/DLSS/tree/v310.9.16/lib/Windows_x86_64/rel |
+| `nvngx_dlssnr.dll` (DLSS 5 Neural Rendering, 266 MB) | NVIDIA RTX Remix 1.6.1, in https://github.com/NVIDIAGameWorks/rtx-remix/releases/download/remix-1.6.1/rtx-remix-for-x64-games-release-remix-1.6.1.zip (NVIDIA RTX SDKs license, in that zip as part of `ThirdPartyLicenses-dxvk.txt`) |
 | `amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_framegeneration_vk.dll` | AMD FidelityFX SDK v2.4.0, https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin |
 | `libxess_fg.dll`, `libxell.dll` | Intel XeSS SDK, commit `de0fb9c1`, https://github.com/intel/xess/tree/de0fb9c1c510661c571164e1418ceca8101dab69/bin |
 | `MFGUnlocker.dll` (packaged; official input plus pinned patch) | MFG-Unlocker v1.8.1, https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.1/MFGUnlocker-v1.8.1.zip |

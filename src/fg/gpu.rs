@@ -1,4 +1,5 @@
-//! Small helpers for the mod's own GPU work (FSR motion-vector conversion, FPS overlay blend):
+//! Small helpers for the mod's own GPU work (FSR motion-vector conversion, FPS overlay blend, Neural
+//! Rendering):
 //! device functions straight from the system loader (not through Streamline), compute pipelines
 //! from embedded SPIR-V (shaders/*.comp, compiled with glslc), device-local images, a ring of
 //! command buffers with fences, and image barriers.
@@ -112,6 +113,7 @@ pub(super) struct Vk {
     pub buf_req: usize,
     pub bind_buf: usize,
     pub update_buffer: usize,
+    pub copy_image: usize,
 }
 static VK: OnceLock<Option<Vk>> = OnceLock::new();
 
@@ -165,13 +167,14 @@ impl Vk {
                 buf_req: g(c"vkGetBufferMemoryRequirements"),
                 bind_buf: g(c"vkBindBufferMemory"),
                 update_buffer: g(c"vkCmdUpdateBuffer"),
+                copy_image: g(c"vkCmdCopyImage"),
             };
             let all = [
                 v.create_shader, v.destroy_shader, v.create_dsl, v.create_playout, v.create_compute, v.create_sampler, v.create_dpool, v.alloc_sets,
                 v.update_sets, v.bind_pipeline, v.bind_sets, v.push, v.dispatch, v.dispatch_indirect, v.barrier, v.create_cpool, v.alloc_cmds, v.begin, v.end, v.reset_cmd,
                 v.create_fence, v.fence_status, v.wait_fences, v.reset_fences, v.create_sem, v.submit, v.wait_idle, v.get_queue, v.create_image,
                 v.destroy_image, v.mem_req, v.alloc_mem, v.free_mem, v.bind_mem, v.create_view, v.destroy_view, v.create_buffer, v.buf_req, v.bind_buf,
-                v.update_buffer,
+                v.update_buffer, v.copy_image,
             ];
             if all.contains(&0) {
                 log(&format!("GPU: device functions missing from the system loader ({all:x?})"));
@@ -301,9 +304,12 @@ pub(super) fn make_buffer(v: &Vk, size: u64, usage: u32) -> Option<u64> {
     Some(buf)
 }
 
-pub(super) fn make_sampler(v: &Vk) -> Option<u64> {
-    let mut ci = [0u8; 0x50]; // nearest, clamp to edge
+/// Clamp to edge; `linear` or nearest.
+pub(super) fn make_sampler(v: &Vk, linear: bool) -> Option<u64> {
+    let mut ci = [0u8; 0x50];
     put32(&mut ci, 0, 31);
+    put32(&mut ci, 0x14, linear as u32);
+    put32(&mut ci, 0x18, linear as u32);
     put32(&mut ci, 0x20, 2);
     put32(&mut ci, 0x24, 2);
     put32(&mut ci, 0x28, 2);
@@ -323,6 +329,7 @@ pub(super) struct Pipe {
 
 pub(super) const DT_COMBINED: u32 = 1;
 pub(super) const DT_STORAGE_IMAGE: u32 = 3;
+pub(super) const DT_UNIFORM: u32 = 6;
 pub(super) const DT_STORAGE_BUFFER: u32 = 7;
 
 /// Compute pipeline with one descriptor set (`types[i]` at binding i), `push` bytes of push
@@ -474,6 +481,11 @@ pub(super) const A_MEM_WRITE: u32 = 0x10000;
 /// One image barrier (colour, mip 0, layer 0) plus an optional global memory barrier.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn barrier(v: &Vk, cmd: usize, image: u64, old: u32, new: u32, src_access: u32, dst_access: u32, src_stage: u32, dst_stage: u32, mem: Option<(u32, u32)>) {
+    barrier_of(v, cmd, image, 1, old, new, src_access, dst_access, src_stage, dst_stage, mem);
+}
+/// ... for any image aspect (VkImageAspectFlags).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn barrier_of(v: &Vk, cmd: usize, image: u64, aspect: u32, old: u32, new: u32, src_access: u32, dst_access: u32, src_stage: u32, dst_stage: u32, mem: Option<(u32, u32)>) {
     let mut ib = [0u8; 0x48];
     put32(&mut ib, 0, 45);
     put32(&mut ib, 0x10, src_access);
@@ -483,7 +495,7 @@ pub(super) fn barrier(v: &Vk, cmd: usize, image: u64, old: u32, new: u32, src_ac
     put32(&mut ib, 0x20, u32::MAX);
     put32(&mut ib, 0x24, u32::MAX);
     put64(&mut ib, 0x28, image);
-    put32(&mut ib, 0x30, 1);
+    put32(&mut ib, 0x30, aspect);
     put32(&mut ib, 0x38, 1);
     put32(&mut ib, 0x40, 1);
     let mut mb = [0u8; 0x18];
@@ -498,6 +510,15 @@ pub(super) fn barrier(v: &Vk, cmd: usize, image: u64, old: u32, new: u32, src_ac
     };
     let ni = (image != 0) as u32;
     vk!(v.barrier, fn(usize, u32, u32, u32, u32, *const u8, u32, usize, u32, *const u8), cmd, src_stage, dst_stage, 0, nm, mb.as_ptr(), 0, 0, ni, ib.as_ptr());
+}
+
+/// The whole of a colour image into another one of the same size; `src` is in TRANSFER_SRC, `dst` in
+/// TRANSFER_DST layout.
+pub(super) fn copy_image(v: &Vk, cmd: usize, src: u64, dst: u64, w: u32, h: u32) {
+    // VkImageCopy: srcSubresource @0 (aspect, mip, layer, count), srcOffset @0x10, dstSubresource
+    // @0x1c, dstOffset @0x2c, extent @0x38
+    let region: [u32; 17] = [1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, w, h, 1];
+    vk!(v.copy_image, fn(usize, u64, u32, u64, u32, u32, *const u32), cmd, src, 6, dst, 7, 1, region.as_ptr());
 }
 
 // ------------------------------------------------------------------ command ring

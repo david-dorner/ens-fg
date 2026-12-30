@@ -1,0 +1,26 @@
+// Neural Rendering in HDR, after: what DLSS 5 changed in the 0..1 picture, put onto the game's own
+// scene (in the scene's encoding), so highlights keep their brightness and an unchanged pixel stays
+// exactly what it was.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "nr_common.glsl"
+layout(set = 0, binding = 1) uniform sampler2D scene;
+layout(set = 0, binding = 2) uniform sampler2D before;
+layout(set = 0, binding = 3) uniform sampler2D after;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D result;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(result);
+    if (any(greaterThanEqual(p, size))) return;
+    vec4 s = textureLod(scene, (vec2(p) + 0.5) / vec2(size), 0.0);
+    vec3 a = texelFetch(after, p, 0).rgb, b = texelFetch(before, p, 0).rgb;
+    if (any(isnan(a)) || any(isinf(a)) || all(equal(a, b))) {
+        imageStore(result, p, s);
+        return;
+    }
+    float m = peak(scene_linear(s.rgb));
+    vec3 change = (decode(clamp(a, 0.0, 1.0)) - decode(b)) * (m > KNEE ? m / rolled(m) : 1.0);
+    vec3 l = (c.flags & 4u) != 0u ? s.rgb : decode(s.rgb);
+    l = max(l + (c.primaries == 1 ? TO_2020 * change : change), 0.0);
+    imageStore(result, p, vec4((c.flags & 4u) != 0u ? l : encode(l), s.a));
+}

@@ -1,5 +1,5 @@
 [size=5][b]EnshroudedFrameGen[/b][/size]
-[b]Frame Generation (DLSS FG 2x–6x / AMD FSR FG 2x / Intel XeSS FG 2x–6x), DLSS preset selection and an FPS overlay, built right into the game's graphics menu.[/b]
+[b]Frame Generation (DLSS FG 2x–6x / AMD FSR FG 2x / Intel XeSS FG 2x–6x), DLSS 5 Neural Rendering, DLSS preset selection and an FPS overlay, built right into the game's graphics menu.[/b]
 
 [line]
 [size=4][b]Features[/b][/size]
@@ -10,6 +10,7 @@
 [*][b]FSR FG[/b] (AMD FidelityFX Frame Generation, 2x): runs on GPUs without DLSS FG too.[/*]
 [*][b]XeSS FG[/b] (Intel XeSS Frame Generation): 2x on NVIDIA and AMD cards, 2x–4x on Intel Arc.[/*]
 [*][b]XeSS FG Unlocker (Experimental)[/b]: XeSS FG up to 6x on NVIDIA and AMD cards. Not tested on AMD yet. Not available on Intel cards, which do 2x–4x by themselves. Off by default, no restart needed.[/*]
+[*][b]Neural Rendering (DLSS 5)[/b] (RTX 50): an NVIDIA AI model reworks light, shading and surfaces of the picture. With settings for its strength, for every upscaler, with or without frame generation. Off by default.[/*]
 [*][b]DLSS Preset[/b]: Auto / M / L / K / J (NVIDIA's DLSS 4.5 presets), applied instantly without a restart.[/*]
 [*][b]FPS overlay[/b] (F9): "game fps / shown fps".[/*]
 [*]HUD stays sharp in generated frames.[/*]
@@ -24,6 +25,7 @@
 [*][b]DLSS FG:[/b] GeForce RTX 40 series or newer (3x–6x: RTX 50 series), recent NVIDIA driver. With the experimental unlocker also RTX 20 / 30, and 3x–6x on RTX 40.[/*]
 [*][b]FSR FG:[/b] a graphics card with a Vulkan driver.[/*]
 [*][b]XeSS FG:[/b] a graphics card with Direct3D 12. 3x–4x: Intel Arc. Up to 6x on NVIDIA and AMD cards: with the experimental unlocker.[/*]
+[*][b]Neural Rendering:[/b] GeForce RTX 50 series, recent NVIDIA driver.[/*]
 [*][b]DLSS Preset:[/b] any GeForce RTX card with DLSS or DLAA selected in the game.[/*]
 [/list][b]Tested on a GeForce RTX 5080, the DLSS FG Unlocker on an RTX 3060 Ti (2x–6x), and XeSS FG by its author on an Intel Arc 140V.[/b] RTX 20, RTX 40 and AMD cards are [b]untested[/b]. If something the mod needs does not start on your system, it turns itself off and the game runs normally. Reports (with ens-fg.log) are very welcome.
 
@@ -62,6 +64,7 @@ Kiln's own "DLSS preset" setting overrides this mod's DLSS Preset row: leave one
 [*][b]DLSS FG Unlocker (Experimental)[/b] (only shown on RTX 20 / 30 / 40): set it to On and the extra DLSS FG options appear. Start with 2x, higher modes cost more on older cards. If a mode above 2x does not work, the mod goes back to 2x. Do not install MFG-Unlocker yourself as well, it is included.[/*]
 [*][b]XeSS FG Unlocker (Experimental)[/b] (shown with XeSS FG on NVIDIA and AMD cards): set it to On and the modes up to 6x appear after a few seconds. If a mode does not work, XeSS FG goes back to 2x. On AMD cards it is not tested and can make the graphics driver reset.[/*]
 [*][b]XeLL Frame Limit[/b] (shown with XeSS FG): the frame limit for XeSS FG. With the XeSS FG Unlocker on, use it instead of RivaTuner (RTSS), whose limit does not count the generated frames then.[/*]
+[*][b]Neural Rendering (DLSS 5)[/b] (only shown on RTX 50): set it to On and the rows for Intensity, Structure, Tone, Auto Mask, Character and Model appear. Changes apply at once. It costs about 3–4 ms per frame at 1440p on an RTX 5080, so the frame rate drops.[/*]
 [*][b]VSync:[/b] DLSS FG on Vulkan does not support VSync, so while DLSS FG is selected VSync is switched off and greyed out. It comes back when you leave DLSS FG. FSR FG and XeSS FG keep your VSync setting.[/*]
 [*][b]DLSS Preset[/b] (below the DLSS quality row, or below Anti-Aliasing with DLAA):
 [list]
@@ -103,7 +106,7 @@ Every release zip is built by GitHub Actions straight from that source. The NVID
 
 [line]
 [size=4][b]Credits / licenses[/b][/size]
-This mod ships unmodified, signed NVIDIA Streamline 2.14.16, NVIDIA DLSS 310.9.16, AMD FidelityFX SDK 2.4.0 and Intel XeSS (XeSS FG 1.3.1, XeLL 1.3.2) runtime files under their respective licenses (included in the zip, in the licenses folder).
+This mod ships unmodified, signed NVIDIA Streamline 2.14.16, NVIDIA DLSS 310.9.16 (Neural Rendering: from NVIDIA RTX Remix 1.6.1), AMD FidelityFX SDK 2.4.0 and Intel XeSS (XeSS FG 1.3.1, XeLL 1.3.2) runtime files under their respective licenses (included in the zip, in the licenses folder).
 [b]XeSS FG was written by [url=https://github.com/Krizzel87]Krizzel87[/url].[/b] Thank you!
 The DLSS FG Unlocker and the XeSS FG Unlocker use [url=https://github.com/dashdogy/MFG-Unlocker]MFG-Unlocker[/url] 1.8.1 by dashdogy (MIT), with its own overlay switched off. Thanks to Miuzarte for the integration and the RTX 30 testing, and to itasli for finding and fixing a start-up crash.
 

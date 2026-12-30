@@ -26,6 +26,7 @@
 //!
 //! Modules: exports (forwarded loader exports), fg (frame generation: DLSS FG through Streamline;
 //! fg/fsr = FSR FG through FidelityFX, fg/hud = HUD-less inputs, fg/overlay = FPS overlay,
+//! fg/nr = DLSS 5 Neural Rendering,
 //! fg/gpu = small Vulkan helpers), game (exe hooks + menu rows), dlss (DLSS preset selection),
 //! patch (call-site redirection + signatures).
 #![allow(non_snake_case, clippy::missing_safety_doc)]
@@ -140,7 +141,7 @@ fn writable(addr: usize, len: usize) -> bool {
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
 const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
 
-const VERSION: &str = concat!("EnshroudedFrameGen ", env!("CARGO_PKG_VERSION"), " (DLSS FG 2x-6x, FSR FG 2x, DLSS preset selection, FPS overlay)");
+const VERSION: &str = concat!("EnshroudedFrameGen ", env!("CARGO_PKG_VERSION"), " (DLSS FG 2x-6x, FSR FG 2x, XeSS FG 2x-6x, DLSS 5 Neural Rendering, DLSS preset selection, FPS overlay)");
 
 // ------------------------------------------------------------------ logging
 static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
@@ -347,7 +348,7 @@ struct Cfg {
 }
 
 /// Every setting with its comment; missing ones are appended to the ini (new installs get all).
-const INI_KEYS: [(&str, &str, &str); 20] = [
+const INI_KEYS: [(&str, &str, &str); 27] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
     ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards), 3 = XeSS FG (set by the graphics menu / hotkey)"),
@@ -359,6 +360,13 @@ const INI_KEYS: [(&str, &str, &str); 20] = [
     ("overlay_hotkey", "78", "# FPS overlay key, hex virtual-key code (78 = F9)"),
     ("dlss_preset", "0", "# DLSS preset: 0 = Auto (RTX 40+: M, L at Ultra Performance; RTX 20/30: K), 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)"),
     ("dlss_preset_menu", "1", "# dlss_preset_menu=0 hides the DLSS Preset row and leaves DLSS completely untouched"),
+    ("neural_rendering", "0", "# DLSS 5 Neural Rendering on GeForce RTX 50 and newer: 1 = on (this and the next 6 are set by the graphics menu)"),
+    ("nr_intensity", "100", "# Neural Rendering, 0..100 %: how much of the reworked picture is shown"),
+    ("nr_structure", "70", "# Neural Rendering, 0..100 %: shapes and surface detail"),
+    ("nr_tone", "30", "# Neural Rendering, 0..100 %: light and contrast"),
+    ("nr_character", "50", "# Neural Rendering, 0..100 %: characters (needs nr_auto_mask=1)"),
+    ("nr_auto_mask", "1", "# Neural Rendering: 1 = characters are recognised and treated with nr_character"),
+    ("nr_model", "0", "# Neural Rendering model: 0 = A, 1 = B, 2 = C"),
     ("dlssg", "1", "# dlssg=0 never offers DLSS frame generation (its Streamline plugin is not loaded)"),
     ("mfg_unlocker", "1", "# mfg_unlocker=0 never loads MFG-Unlocker (only ever loaded on RTX 20 / 30 / 40, or with xess_fg_unlocker=1) and hides its menu switches"),
     ("dlss_fg_unlocker", "0", "# EXPERIMENTAL DLSS FG Unlocker: 1 = offer DLSS FG on RTX 20 / 30 and 3x - 6x on RTX 40; needs mfg_unlocker=1 (set by the graphics menu)"),
@@ -439,6 +447,7 @@ fn read_cfg(fg: &Path) -> Cfg {
     let _ = fg::CFG.set(fg::read_fg_cfg(&txt));
     fg::overlay::init(fg::CFG.get().map(|c| c.overlay).unwrap_or(false));
     dlss::read_cfg(&txt);
+    fg::nr::read_cfg(&txt, fg);
     let get = |k: &str, d: bool| {
         txt.lines()
             .filter_map(|l| l.split_once('='))

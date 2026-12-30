@@ -1,0 +1,25 @@
+// Stands in for the game's HDR composite in frame_test.cpp: the same descriptor set, the same encoding of
+// the scene. composite.h is this file, compiled: glslc -O -mfmt=num composite.comp -o composite.h
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform Constants {
+    int primaries, transfer;
+    float paperWhite, clampFactor;
+    uvec2 targetSize;
+    vec2 invTargetSize;
+    uint flags;
+};
+layout(set = 0, binding = 1) uniform texture2D scene;
+layout(set = 0, binding = 2) uniform texture2D ui;
+layout(set = 0, binding = 3, rgb10_a2) uniform writeonly image2D target;
+layout(set = 0, binding = 4) uniform sampler linearClamp;
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= targetSize.x || p.y >= targetSize.y) return;
+    vec4 u = texelFetch(ui, ivec2(p), 0);
+    vec3 s = textureLod(sampler2D(scene, linearClamp), (vec2(p) + 0.5) * invTargetSize, 0.0).rgb * (1.0 - u.a) + u.rgb;
+    if ((flags & 4u) == 0u) s = mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), greaterThan(s, vec3(0.04045)));
+    vec3 y = pow(max(s, 0.0) * paperWhite / 10000.0, vec3(0.1593017578125));
+    imageStore(target, ivec2(p), vec4(pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), vec3(78.84375)), 1.0));
+}

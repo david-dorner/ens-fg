@@ -1,0 +1,14 @@
+// Neural Rendering in HDR, before: the game's scene as the ordinary 0..1 sRGB picture DLSS 5 expects.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "nr_common.glsl"
+layout(set = 0, binding = 1) uniform sampler2D scene;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D picture;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(picture);
+    if (any(greaterThanEqual(p, size))) return;
+    vec3 l = scene_linear(textureLod(scene, (vec2(p) + 0.5) / vec2(size), 0.0).rgb);
+    float m = peak(l);
+    imageStore(picture, p, vec4(encode(l * (m > KNEE ? rolled(m) / m : 1.0)), 1.0));
+}

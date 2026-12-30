@@ -490,7 +490,11 @@ macro_rules! noted {
             $(if name == $name.as_bytes() {
                 return Some((&$real, $f as *const () as usize));
             })*
-            (name == b"vkCreateComputePipelines").then_some((&G_PIPELINES, g_pipelines as *const () as usize))
+            match name {
+                b"vkCreateComputePipelines" => Some((&G_PIPELINES, g_pipelines as *const () as usize)),
+                b"vkCreateDescriptorPool" => Some((&G_POOL, g_pool as *const () as usize)),
+                _ => None,
+            }
         }
     };
 }
@@ -498,13 +502,62 @@ noted!(
     ("vkCreateShaderModule", g_shader, G_SHADER),
     ("vkCreateDescriptorSetLayout", g_set_layout, G_SET_LAYOUT),
     ("vkCreatePipelineLayout", g_pipe_layout, G_PIPE_LAYOUT),
-    ("vkCreateDescriptorPool", g_pool, G_POOL),
     ("vkCreateBuffer", g_buffer, G_BUFFER),
     ("vkCreateImage", g_image, G_IMAGE),
     ("vkCreateImageView", g_view, G_VIEW),
     ("vkCreateSampler", g_sampler, G_SAMPLER),
     ("vkAllocateMemory", g_memory, G_MEMORY)
 );
+static G_POOL: AtomicUsize = AtomicUsize::new(0);
+/// FidelityFX reserves far more descriptors than frame generation needs, and Intel's driver refuses that
+/// much (Arc 140V: VK_ERROR_OUT_OF_HOST_MEMORY): then the same number of sets is asked for with half the descriptors, and again.
+unsafe extern "system" fn g_pool(dev: usize, ci: *const c_void, al: *const c_void, out: *mut u64) -> i32 {
+    type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
+    // SAFETY: as in `noted`.
+    let make = |ci: *const c_void| unsafe { std::mem::transmute::<usize, F>(G_POOL.load(SeqCst))(dev, ci, al, out) };
+    #[cfg(feature = "testhooks")]
+    let make = |ci: *const c_void| {
+        // the first ENS_POOL_FAIL attempts are refused
+        static LEFT: AtomicU32 = AtomicU32::new(u32::MAX);
+        if LEFT.load(SeqCst) == u32::MAX {
+            LEFT.store(std::env::var("ENS_POOL_FAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(0), SeqCst);
+        }
+        if LEFT.load(SeqCst) > 0 {
+            LEFT.fetch_sub(1, SeqCst);
+            return -1;
+        }
+        make(ci)
+    };
+    let mut r = make(ci);
+    // VkDescriptorPoolCreateInfo: flags @16, maxSets @20, poolSizeCount @24, pPoolSizes @32
+    let mut info = [0u8; 40];
+    if r >= 0 || !safe_read(ci as usize, &mut info) {
+        return r;
+    }
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap_or([0; 4]));
+    let (flags, sets, n) = (word(&info, 16), word(&info, 20), word(&info, 24) as usize);
+    let mut sizes = vec![0u8; n.min(32) * 8]; // (type, count) each
+    if n > 32 || !safe_read(u64::from_le_bytes(info[32..40].try_into().unwrap_or([0; 8])) as usize, &mut sizes) {
+        rec(|| format!("vkCreateDescriptorPool -> {r}"));
+        return r;
+    }
+    let asked: Vec<(u32, u32)> = sizes.chunks(8).map(|c| (word(c, 0), word(c, 4))).collect();
+    let mut part = 1;
+    let first = r;
+    while r < 0 && part < 64 {
+        part *= 2;
+        for (c, &(_, count)) in sizes.chunks_mut(8).zip(&asked) {
+            c[4..].copy_from_slice(&count.div_ceil(part).to_le_bytes());
+        }
+        info[32..40].copy_from_slice(&(sizes.as_ptr() as u64).to_le_bytes());
+        r = make(info.as_ptr() as *const c_void);
+    }
+    log(&format!(
+        "FSR: the driver refused the descriptor pool ({first}): flags {flags:#x}, {sets} sets, (type, number) {asked:?}; {}",
+        if r < 0 { format!("1/{part} of it too ({r})") } else { format!("1/{part} of it works") }
+    ));
+    r
+}
 static G_PIPELINES: AtomicUsize = AtomicUsize::new(0);
 unsafe extern "system" fn g_pipelines(dev: usize, cache: u64, n: u32, ci: *const c_void, al: *const c_void, out: *mut u64) -> i32 {
     type F = unsafe extern "system" fn(usize, u64, u32, *const c_void, *const c_void, *mut u64) -> i32;
@@ -1440,7 +1493,7 @@ fn gpu_for(v: &Vk, family: u32) -> Option<std::sync::MutexGuard<'static, Option<
         }
         let made = || {
             let pipe = gpu::compute_pipeline(v, "FSR motion vectors", MV_SPV, &[gpu::DT_COMBINED, gpu::DT_STORAGE_IMAGE], 0, 8)?;
-            let sampler = gpu::make_sampler(v)?;
+            let sampler = gpu::make_sampler(v, false)?;
             Some((pipe, sampler, gpu::make_ring(v, family, 8)?))
         };
         let Some((pipe, sampler, ring)) = made() else {

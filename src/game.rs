@@ -9,7 +9,7 @@
 //!    FXAA) with the frame's depth + motion vector textures, jitter and render size
 //!  * settings menu: the Anti-Aliasing list widget call -> our "Frame Generation"
 //!    (Off / DLSS FG / FSR FG) + "Frame Generation Mode" (DLSS FG multiplier) + "DLSS FG
-//!    Unlocker" (RTX 20 / 30 / 40) rows right above it; the VSync list widget call -> forced Off + greyed while DLSS frame generation is on
+//!    Unlocker" (RTX 20 / 30 / 40) + "Neural Rendering" (RTX 50) rows right above it; the VSync list widget call -> forced Off + greyed while DLSS frame generation is on
 //!
 //! Every hook calls the original first or last and returns its result; our part runs inside
 //! catch_unwind and reads game memory only through safe_read.
@@ -315,6 +315,7 @@ static MODE_LIST: OnceLock<usize> = OnceLock::new();
 static UNLOCK_LIST: OnceLock<usize> = OnceLock::new();
 static XESS_UNLOCK_LIST: OnceLock<usize> = OnceLock::new();
 static LIMIT_LIST: OnceLock<usize> = OnceLock::new();
+static NR_LISTS: [OnceLock<usize>; 7] = [const { OnceLock::new() }; 7];
 static MENU_LOGGED: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn leaked_list(cell: &OnceLock<usize>) -> usize {
@@ -451,6 +452,51 @@ fn draw_fg_rows(aa: usize) {
     draw_switch(&UNLOCK_LIST, aa, b"DLSS FG Unlocker (Experimental)", unlocker, crate::mfg::set_toggle);
 }
 
+const NR_DESC: &[u8] = b"DLSS 5 Neural Rendering: an NVIDIA AI model reworks light, shading and surfaces of the finished picture. Works with every Anti-Aliasing setting and with or without frame generation. Needs a lot of GPU time, so the frame rate drops.";
+const NR_MISSING: &[u8] = b"Not available: nvngx_dlssnr.dll is missing in the folder of this mod (Mods\\EnshroudedFrameGen). Install the complete mod and restart the game.";
+const NR_UNSUPPORTED: &[u8] = b"Not available: DLSS 5 does not work with this graphics driver. Install the newest NVIDIA driver and restart the game.";
+const NR_FAILED: &[u8] = b"DLSS 5 Neural Rendering failed and is off until the game is restarted. ens-fg.log in the folder of this mod says why.";
+
+/// DLSS 5 Neural Rendering: the switch, and its settings while it is on.
+fn draw_nr_rows(aa: usize) {
+    use fg::nr::{self, Row};
+    let row = nr::row();
+    let desc = match row {
+        Row::None => return,
+        Row::Ready => NR_DESC,
+        Row::FileMissing => NR_MISSING,
+        Row::Unsupported => NR_UNSUPPORTED,
+        Row::Failed => NR_FAILED,
+    };
+    const OFF_ON: [(u32, &[u8]); 2] = [(0, b"Off"), (1, b"On")];
+    const PERCENT: [(u32, &[u8]); 11] = [(0, b"0 %"), (10, b"10 %"), (20, b"20 %"), (30, b"30 %"), (40, b"40 %"), (50, b"50 %"), (60, b"60 %"), (70, b"70 %"), (80, b"80 %"), (90, b"90 %"), (100, b"100 %")];
+    const MODELS: [(u32, &[u8]); 3] = [(0, b"Model A"), (1, b"Model B"), (2, b"Model C")];
+    let draw = |i: usize, entries: &[(u32, &'static [u8])], label: &'static [u8], desc: &'static [u8], usable: bool, s: &nr::Setting| {
+        let cur = s.get();
+        let mut entries = entries.to_vec();
+        if !entries.iter().any(|(v, _)| *v == cur) {
+            entries.push((cur, b"Custom (ini)"));
+        }
+        if let Some(v) = draw_list(leaked_list(&NR_LISTS[i]), aa, &entries, label, desc, usable, cur) {
+            if usable && v != cur {
+                s.set(v);
+            }
+        }
+    };
+    draw(0, &OFF_ON, b"Neural Rendering (DLSS 5)", desc, row == Row::Ready, &nr::SWITCH);
+    if row != Row::Ready || nr::SWITCH.get() == 0 {
+        return;
+    }
+    draw(1, &PERCENT, b"NR Intensity", b"How much of the reworked picture is shown. 0 % is the game's own picture. Default: 100 %.", true, &nr::INTENSITY);
+    draw(2, &PERCENT, b"NR Structure", b"How strongly shapes and surface detail are reworked. Default: 70 %.", true, &nr::STRUCTURE);
+    draw(3, &PERCENT, b"NR Tone", b"How strongly light and contrast are reworked. Default: 30 %.", true, &nr::TONE);
+    draw(4, &OFF_ON, b"NR Auto Mask", b"DLSS 5 recognises characters by itself and treats them with their own strength (NR Character). Default: On.", true, &nr::AUTO_MASK);
+    if nr::AUTO_MASK.get() == 1 {
+        draw(5, &PERCENT, b"NR Character", b"How strongly characters are reworked. Default: 50 %.", true, &nr::CHARACTER);
+    }
+    draw(6, &MODELS, b"NR Model", b"Three looks made by NVIDIA. Default: Model A.", true, &nr::MODEL);
+}
+
 /// An Off / On row (None: no row).
 fn draw_switch(list: &OnceLock<usize>, aa: usize, label: &'static [u8], row: Option<crate::mfg::Toggle>, set: fn(bool)) {
     let Some(t) = row else { return };
@@ -466,6 +512,7 @@ unsafe extern "system" fn h_aa(aa: usize, value: usize) -> usize {
     let _ = catch_unwind(|| {
         if fg::enabled() {
             draw_fg_rows(aa);
+            draw_nr_rows(aa);
         }
     });
     type F = unsafe extern "system" fn(usize, usize) -> usize;

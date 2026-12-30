@@ -5,6 +5,8 @@ https://github.com/david-dorner/ens-fg
 Adds to Enshrouded:
   * Frame Generation: Off / DLSS FG (NVIDIA, 2x - 6x) / FSR FG (AMD FidelityFX, 2x) /
     XeSS FG (Intel, 2x; 2x - 4x on Arc)
+  * Neural Rendering (DLSS 5): an NVIDIA AI model reworks light, shading and surfaces of
+    the picture (RTX 50)
   * DLSS Preset selection: Auto / M / L / K / J, applied instantly
   * FPS overlay (top left): "game fps / shown fps", updated every second
 
@@ -24,12 +26,13 @@ Requirements
       GeForce RTX: 2x; 3x - 6x with the experimental unlocker (see below)
       Intel Arc:   2x - 4x
       AMD:         2x; 3x - 6x with the experimental unlocker (untested)
+  * Neural Rendering: GeForce RTX 50 series and a recent NVIDIA driver.
   * DLSS Preset: an NVIDIA RTX card with DLSS or DLAA selected in the game.
 
-Tested on: GeForce RTX 5080 (DLSS FG, FSR FG, XeSS FG); the DLSS FG Unlocker on an
-RTX 3060 Ti at 2x - 6x; XeSS FG by its author on an Intel Arc 140V. RTX 20, RTX 40 and
-AMD cards are untested. If anything the mod needs does not start, it turns itself off and
-the game runs normally.
+Tested on: GeForce RTX 5080 (DLSS FG, FSR FG, XeSS FG, Neural Rendering with HDR off); the
+DLSS FG Unlocker on an RTX 3060 Ti at 2x - 6x; XeSS FG by its author on an Intel Arc 140V.
+RTX 20, RTX 40 and AMD cards are untested. If anything the mod needs does not start, it
+turns itself off and the game runs normally.
 
 
 Install
@@ -109,6 +112,23 @@ HUD: the HUD stays sharp in generated frames, with HDR on and with
 HDR off. You can switch HDR in the game's settings at any time. If another mod's on-screen
 UI flickers with frame generation on, try fg_hud_tags=0 in ens-fg.ini.
 
+Neural Rendering (DLSS 5)
+-------------------------
+On GeForce RTX 50 cards Settings > Graphics has the row "Neural Rendering (DLSS 5)". It is off by
+default. An NVIDIA AI model then reworks light, shading and surfaces of the finished picture. It works
+with every anti-aliasing mode / upscaler, with or without frame generation, and leaves the HUD alone.
+It takes about 3 - 4 ms per frame at 2560x1440 on an RTX 5080, so the frame rate drops. While it is on,
+these rows appear; changes apply at once:
+  NR Intensity   how much of the reworked picture is shown (default 100 %)
+  NR Structure   shapes and surface detail (default 70 %)
+  NR Tone        light and contrast (default 30 %)
+  NR Auto Mask   characters are recognised and get their own strength (default On)
+  NR Character   how strongly characters are reworked (default 50 %)
+  NR Model       three looks made by NVIDIA (default Model A)
+In ens-fg.ini (nr_intensity, nr_structure, ...) any value from 0 to 100 works.
+It needs nvngx_dlssnr.dll (266 MB) in the mod folder. If you do not want it, you can delete that file.
+
+
 RTX 20 / 30 / 40: DLSS FG Unlocker (experimental)
 -------------------------------------------------
 On these cards Settings > Graphics has one more row: "DLSS FG Unlocker (Experimental)". It is
@@ -162,6 +182,7 @@ comment above it. The menu and hotkeys write to it. Useful ones:
   xess=0              no XeSS FG; its DLLs are never loaded
   xefg_ui=0           XeSS FG also interpolates the HUD: smoother map markers, but menus can smear
   dlssg=0             no DLSS FG
+  neural_rendering=0  no Neural Rendering
   mfg_unlocker=0      never load the DLSS FG Unlocker (RTX 20 / 30 / 40)
   dlss_preset_menu=0  no DLSS Preset row; DLSS is left untouched
   fg_hud_tags=0       no separate HUD image for frame generation
@@ -214,11 +235,11 @@ Credits / licenses
 XeSS FG was written by Krizzel87 (ensxefg_bridge.dll). Thanks to Miuzarte for the
 integration of MFG-Unlocker and the RTX 30 testing, and to itasli for a crash fix.
 
-This mod uses NVIDIA DLSS (Super Resolution and Frame Generation), NVIDIA Streamline,
+This mod uses NVIDIA DLSS (Super Resolution, Frame Generation and Neural Rendering), NVIDIA Streamline,
 AMD FidelityFX Frame Generation, Intel XeSS Frame Generation, and the optional
 MFG-Unlocker v1.8.1. The NVIDIA, AMD and Intel files in Mods\EnshroudedFrameGen are
-unmodified, signed releases (Streamline SDK 2.14.16, DLSS SDK 310.9.16, FidelityFX SDK
-2.4.0, libxess_fg 1.3.1, libxell 1.3.2). MFGUnlocker.dll is a derivative of
+unmodified, signed releases (Streamline SDK 2.14.16, DLSS SDK 310.9.16, nvngx_dlssnr.dll
+310.9.16 from RTX Remix 1.6.1, FidelityFX SDK 2.4.0, libxess_fg 1.3.1, libxell 1.3.2). MFGUnlocker.dll is a derivative of
 the official v1.8.1 release with its optional overlay disabled by one three-byte patch.
 It is not Authenticode-signed; the official release zip/DLL and the integration copy are
 pinned by SHA-256 in the build and checked again at startup before the DLL is loaded. Its

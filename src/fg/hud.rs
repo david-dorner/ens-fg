@@ -17,6 +17,8 @@
 //! it in render passes that LOAD it. So in SDR the frame without UI exists exactly once: right
 //! before the first render pass that loads a back-buffer image. There we copy it into our own
 //! image (same format) = the hud-less colour (section "SDR" below). There is no UI image in SDR.
+//! DLSS 5 Neural Rendering (nr.rs) reworks the picture at the same two places, before the hud-less
+//! image is made, so that has it too; it works without frame generation as well.
 //! Every failure just disables this module for the session; depth/MV frame generation keeps
 //! working without it.
 use super::*;
@@ -125,6 +127,15 @@ thread_local! {
     static BOUND_CP: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
+/// Does anybody need the game's views and descriptor sets followed?
+fn tracking() -> bool {
+    !DISABLED.load(Relaxed) || super::nr::on()
+}
+/// Hud-less images are wanted: HUD separation works, and a frame generation is selected.
+fn separating() -> bool {
+    !disabled() && effective_backend() != Backend::Off
+}
+
 fn disable(why: &str) {
     if !DISABLED.swap(true, SeqCst) {
         log(&format!("FG-HUD: disabled for this session: {why} (frame generation continues without HUD separation)"));
@@ -204,7 +215,7 @@ unsafe extern "system" fn w_create_view(dev: usize, ci: *const c_void, alloc: *c
     type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
     // SAFETY: Streamline's vkCreateImageView, original arguments.
     let r = unsafe { std::mem::transmute::<usize, F>(horig(H_VIEW))(dev, ci, alloc, out) };
-    if r == 0 && !DISABLED.load(Relaxed) {
+    if r == 0 && tracking() {
         let _ = catch_unwind(|| {
             // VkImageViewCreateInfo: sType 15 @0, image @0x18, viewType @0x20, format @0x24
             let mut b = [0u8; 0x28];
@@ -362,12 +373,12 @@ unsafe extern "system" fn w_update_tmpl_khr(dev: usize, set: u64, tmpl: u64, dat
 /// VkWriteDescriptorSet (0x40 bytes): dstSet @0x10, dstBinding @0x18, count @0x20, type @0x24,
 /// pImageInfo @0x28 (sampler, view, layout: 0x18 each), pBufferInfo @0x30 (buffer, offset, range).
 unsafe extern "system" fn w_update_sets(dev: usize, nw: u32, pw: *const u8, nc: u32, pc: *const c_void) {
-    if nw > 0 && !pw.is_null() && !DISABLED.load(Relaxed) && SWAP.format() == 64 {
+    if nw > 0 && !pw.is_null() && tracking() && SWAP.format() == 64 {
         let _ = catch_unwind(|| scan_writes(nw, pw as usize));
     }
     // VkCopyDescriptorSet (0x38): dstSet @0x20, dstBinding @0x28 -- a copy into a tracked set
     // changes it behind our back
-    if nc > 0 && !pc.is_null() && !DISABLED.load(Relaxed) {
+    if nc > 0 && !pc.is_null() && tracking() {
         let _ = catch_unwind(|| {
             for k in 0..nc.min(1024) as usize {
                 let mut b = [0u8; 0x30];
@@ -494,7 +505,7 @@ fn scan_writes(nw: u32, pw: usize) {
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn w_bind_sets(cmd: usize, bp: u32, layout: u64, first: u32, n: u32, sets: *const u64, nd: u32, dyns: *const u32) {
-    if bp == 1 && first == 0 && n >= 1 && !sets.is_null() && !DISABLED.load(Relaxed) {
+    if bp == 1 && first == 0 && n >= 1 && !sets.is_null() && tracking() {
         let _ = catch_unwind(|| {
             let s0 = safe_read_u64(sets as usize).unwrap_or(0);
             if s0 != 0 && COMPOSITE_SETS.iter().any(|c| c.load(Relaxed) == s0) {
@@ -505,6 +516,7 @@ unsafe extern "system" fn w_bind_sets(cmd: usize, bp: u32, layout: u64, first: u
                         d.push(u32::from_le_bytes(b));
                     }
                 }
+                SEEN_BINDS.fetch_add(1, Relaxed);
                 pending_put(Pending { cmd, layout, set: s0, dyn_offsets: d });
             } else if pending_has(cmd) {
                 pending_take(cmd);
@@ -546,19 +558,60 @@ unsafe extern "system" fn w_dispatch(cmd: usize, x: u32, y: u32, z: u32) {
             });
         }
     }
+    let pending = if pending_has(cmd) { pending_take(cmd) } else { None };
+    let (w, h) = SWAP.size();
+    let seen = pending.is_some();
+    let composite = pending.filter(|_| z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8));
+    if seen && composite.is_none() {
+        SEEN_SIZE.store((x.min(0xffff) as u64) << 32 | (y.min(0xffff) as u64) << 16 | z.min(0xffff) as u64, Relaxed);
+    }
+    // Neural Rendering: the composite reads our scene image instead of its own
+    let ours = composite.as_ref().filter(|_| super::nr::on()).and_then(|p| catch_unwind(AssertUnwindSafe(|| rework(p, w, h))).unwrap_or(None));
     // SAFETY: Streamline's vkCmdDispatch, original arguments.
     unsafe { std::mem::transmute::<usize, F>(horig(H_DISPATCH))(cmd, x, y, z) };
-    if pending_has(cmd) {
-        let p = pending_take(cmd);
-        let (w, h) = SWAP.size();
-        if z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8) && !disabled() && effective_backend() != Backend::Off {
-            if let Some(p) = p {
-                if catch_unwind(AssertUnwindSafe(|| replay(&p, x, y))).is_err() {
-                    disable("panic in replay (caught)");
-                }
-            }
+    if let Some(p) = composite {
+        if separating() && catch_unwind(AssertUnwindSafe(|| replay(&p, ours, x, y))).is_err() {
+            disable("panic in replay (caught)");
+        }
+        if ours.is_some() {
+            bind_set(&p, p.set);
         }
     }
+}
+
+/// Set 0 of the game's composite on its command buffer.
+fn bind_set(p: &Pending, set: u64) {
+    type F = unsafe extern "system" fn(usize, u32, u64, u32, u32, *const u64, u32, *const u32);
+    let set = [set];
+    // SAFETY: Streamline's (unwrapped) function; we are inside the game's own vkCmdDispatch on this
+    // command buffer; a set of the layout it has bound there, with the same dynamic offsets.
+    in_sl(|| unsafe { std::mem::transmute::<usize, F>(horig(H_BIND_SETS))(p.cmd, 1, p.layout, 0, 1, set.as_ptr(), p.dyn_offsets.len() as u32, p.dyn_offsets.as_ptr()) });
+}
+
+/// HDR, just before the game's composite: the scene goes through Neural Rendering. The set that is
+/// bound now (the game's with our scene image), None = the game's own as before.
+fn rework(p: &Pending, w: u32, h: u32) -> Option<u64> {
+    // the game's pipeline has to be put back afterwards
+    let (_, pipeline) = BOUND_CP.try_with(|c| c.get()).ok().filter(|(cmd, pipeline)| *cmd == p.cmd && *pipeline != 0)?;
+    let d = dev()?;
+    let (cs, set_layout) = track(|t| {
+        let cs = *t.sets.iter().find(|c| c.set == p.set)?;
+        let sl = *t.playouts.get(&p.layout)?;
+        (t.set_layouts.get(&sl) == Some(&true) && composite_ok(t, &cs)).then_some((cs, sl))
+    })??;
+    let (constants, scene) = (cs.w[0]?, cs.w[1]?);
+    let offset = constants.offset + if constants.ty == 8 { *p.dyn_offsets.first()? as u64 } else { 0 };
+    let view = super::nr::hdr(p.cmd, &super::nr::Scene { constants: (constants.buffer, offset), view: scene.view, layout: scene.layout }, w, h);
+    type F = unsafe extern "system" fn(usize, u32, u64);
+    // SAFETY: Streamline's (unwrapped) vkCmdBindPipeline; the pipeline the game had bound.
+    in_sl(|| unsafe { std::mem::transmute::<usize, F>(horig(H_BIND_PIPE))(p.cmd, 1, pipeline) });
+    let set = view.and_then(|view| {
+        let set = next_set(d, set_layout)?;
+        fill_set(d, set, p.set, &[0, 2, 3], &[(1, scene.ty, [scene.sampler, view, super::nr::READ_ONLY as u64])]);
+        Some(set)
+    });
+    bind_set(p, set.unwrap_or(p.set));
+    set
 }
 
 // ------------------------------------------------------------------ our resources
@@ -636,13 +689,14 @@ struct Res {
     hudless: Img,
     clear_ui: Img,
     ui_cleared: bool,
-    /// one ring of descriptor sets per game set layout (rewritten round-robin, so a set is
-    /// never updated while an earlier frame's command buffer may still use it)
-    rings: Vec<Ring>,
     retired: Vec<(u64, Img)>, // (frame to free at, image)
 }
-const RING: usize = 12;
+/// up to 2 sets per frame (Neural Rendering's and the replay's)
+const RING: usize = 24;
 const MAX_LAYOUTS: usize = 4;
+/// One ring of descriptor sets per set layout of the game's composite (rewritten round-robin, so a set
+/// is never updated while an earlier frame's command buffer may still use it).
+static RINGS: Mutex<Vec<Ring>> = Mutex::new(Vec::new());
 struct Ring {
     set_layout: u64,
     sets: Vec<u64>,
@@ -747,6 +801,8 @@ fn free_img(d: &Dev, i: Img) {
 /// Called once per presented frame: frees images retired at least 16 frames ago.
 pub fn on_present() {
     let _ = catch_unwind(sdr_watch);
+    let _ = catch_unwind(hdr_watch);
+    let _ = catch_unwind(super::nr::on_present);
     let n = FRAME_NO.fetch_add(1, Relaxed) + 1;
     let _ = catch_unwind(|| {
         let Some(d) = dev() else { return };
@@ -781,15 +837,13 @@ fn ensure_res(d: &Dev, w: u32, h: u32, fmt: u32) -> bool {
     // the old ones are only given up now: after a failure above they stay known (and freed later)
     let retire_at = FRAME_NO.load(Relaxed) + 16;
     let mut retired = Vec::new();
-    let mut rings = Vec::new();
     if let Some(old) = g.take() {
         retired = old.retired;
         retired.push((retire_at, old.hudless));
         retired.push((retire_at, old.clear_ui));
-        rings = old.rings;
     }
     log(&format!("FG-HUD: hud-less target {w}x{h} format {fmt} ({}) + transparent UI image created", if fmt == 64 { "HDR" } else { "SDR" }));
-    *g = Some(Res { w, h, fmt, hudless, clear_ui, ui_cleared: false, rings, retired });
+    *g = Some(Res { w, h, fmt, hudless, clear_ui, ui_cleared: false, retired });
     true
 }
 
@@ -853,57 +907,56 @@ fn make_ring(d: &Dev, set_layout: u64) -> Option<Ring> {
     Some(Ring { set_layout, sets, next: 0 })
 }
 
-/// Picks the next set of the ring for this layout and writes the frame's bindings into it.
-fn write_our_set(d: &Dev, r: &mut Res, cs: &CompositeSet, set_layout: u64) -> Option<u64> {
-    if !r.rings.iter().any(|g| g.set_layout == set_layout) {
-        if r.rings.len() >= MAX_LAYOUTS {
+/// The next set of the ring for this set layout.
+fn next_set(d: &Dev, set_layout: u64) -> Option<u64> {
+    let mut g = RINGS.lock().ok()?;
+    if !g.iter().any(|r| r.set_layout == set_layout) {
+        if g.len() >= MAX_LAYOUTS {
             log("FG-HUD: too many composite set layouts");
             return None;
         }
-        r.rings.push(make_ring(d, set_layout)?);
+        g.push(make_ring(d, set_layout)?);
     }
-    let (clear_view, hud_view) = (r.clear_ui.view, r.hudless.view);
-    let ring = r.rings.iter_mut().find(|g| g.set_layout == set_layout)?;
+    let ring = g.iter_mut().find(|r| r.set_layout == set_layout)?;
     let set = ring.sets[ring.next % RING];
     ring.next = (ring.next + 1) % RING;
-    // bindings 0 (constants) and 1 (scene) are copied from the game's set as it is bound right
-    // now, so they are exactly what the game's own dispatch uses (never a stale capture);
-    // binding 2 = our cleared UI image, binding 3 = our hud-less target.
-    let b2 = cs.w[2]?;
-    let infos: [[u64; 3]; 2] = [[b2.sampler, clear_view, 5], [0, hud_view, 1]];
-    let types = [b2.ty, 3];
-    let mut writes = [0u8; 0x40 * 2];
-    for i in 0..2 {
-        let w = &mut writes[i * 0x40..(i + 1) * 0x40];
-        w[0..4].copy_from_slice(&35u32.to_le_bytes());
-        w[0x10..0x18].copy_from_slice(&set.to_le_bytes());
-        w[0x18..0x1c].copy_from_slice(&(i as u32 + 2).to_le_bytes());
-        w[0x20..0x24].copy_from_slice(&1u32.to_le_bytes());
-        w[0x24..0x28].copy_from_slice(&types[i].to_le_bytes());
-        w[0x28..0x30].copy_from_slice(&(infos[i].as_ptr() as u64).to_le_bytes());
-    }
-    // VkCopyDescriptorSet (0x38): sType 36, srcSet @0x10, srcBinding @0x18, dstSet @0x20,
-    // dstBinding @0x28, descriptorCount @0x30
-    let mut copies = [0u8; 0x38 * 2];
-    for i in 0..2 {
-        let c = &mut copies[i * 0x38..(i + 1) * 0x38];
-        c[0..4].copy_from_slice(&36u32.to_le_bytes());
-        c[0x10..0x18].copy_from_slice(&cs.set.to_le_bytes());
-        c[0x18..0x1c].copy_from_slice(&(i as u32).to_le_bytes());
-        c[0x20..0x28].copy_from_slice(&set.to_le_bytes());
-        c[0x28..0x2c].copy_from_slice(&(i as u32).to_le_bytes());
-        c[0x30..0x34].copy_from_slice(&1u32.to_le_bytes());
-    }
-    type F = unsafe extern "system" fn(usize, u32, *const u8, u32, *const u8);
-    // SAFETY: Streamline's vkUpdateDescriptorSets (unwrapped original), arrays outlive the call;
-    // our set was last used RING frames ago; the source set is the one the game is binding on
-    // this thread right now (so it is valid and not being updated concurrently) and has the same
-    // set layout (our ring is keyed by the layout it is bound with).
-    in_sl(|| unsafe { std::mem::transmute::<usize, F>(horig(H_UPDATE_SETS))(d.dev, 2, writes.as_ptr(), 2, copies.as_ptr()) });
     Some(set)
 }
 
-fn replay(p: &Pending, x: u32, y: u32) {
+/// Fills one of our sets: the bindings `copied` from the set `from` (which the composite uses right now,
+/// so they are exactly what the game's own dispatch reads, never a stale capture), and images of our
+/// own (binding, descriptor type, sampler / view / layout).
+fn fill_set(d: &Dev, set: u64, from: u64, copied: &[u32], images: &[(u32, u32, [u64; 3])]) {
+    let mut writes = vec![0u8; 0x40 * images.len()];
+    for (w, (binding, ty, info)) in writes.chunks_exact_mut(0x40).zip(images) {
+        w[0..4].copy_from_slice(&35u32.to_le_bytes());
+        w[0x10..0x18].copy_from_slice(&set.to_le_bytes());
+        w[0x18..0x1c].copy_from_slice(&binding.to_le_bytes());
+        w[0x20..0x24].copy_from_slice(&1u32.to_le_bytes());
+        w[0x24..0x28].copy_from_slice(&ty.to_le_bytes());
+        w[0x28..0x30].copy_from_slice(&(info.as_ptr() as u64).to_le_bytes());
+    }
+    // VkCopyDescriptorSet (0x38): sType 36, srcSet @0x10, srcBinding @0x18, dstSet @0x20,
+    // dstBinding @0x28, descriptorCount @0x30
+    let mut copies = vec![0u8; 0x38 * copied.len()];
+    for (c, binding) in copies.chunks_exact_mut(0x38).zip(copied) {
+        c[0..4].copy_from_slice(&36u32.to_le_bytes());
+        c[0x10..0x18].copy_from_slice(&from.to_le_bytes());
+        c[0x18..0x1c].copy_from_slice(&binding.to_le_bytes());
+        c[0x20..0x28].copy_from_slice(&set.to_le_bytes());
+        c[0x28..0x2c].copy_from_slice(&binding.to_le_bytes());
+        c[0x30..0x34].copy_from_slice(&1u32.to_le_bytes());
+    }
+    type F = unsafe extern "system" fn(usize, u32, *const u8, u32, *const u8);
+    // SAFETY: Streamline's vkUpdateDescriptorSets (unwrapped original), arrays outlive the call; our
+    // set was last used many frames ago; the source set is bound on this thread right now (so it is
+    // valid and not being updated concurrently) and has the same set layout (our ring is keyed by it).
+    in_sl(|| unsafe { std::mem::transmute::<usize, F>(horig(H_UPDATE_SETS))(d.dev, images.len() as u32, writes.as_ptr(), copied.len() as u32, copies.as_ptr()) });
+}
+
+/// Right after the game's composite: once more without the UI, into our image. `scene` = the set that
+/// composite was done with instead of the game's own (Neural Rendering).
+fn replay(p: &Pending, scene: Option<u64>, x: u32, y: u32) {
     let Some(d) = dev() else {
         disable("device functions unavailable");
         return;
@@ -955,10 +1008,12 @@ fn replay(p: &Pending, x: u32, y: u32) {
     RES_FAILS.store(0, Relaxed);
     let Ok(mut g) = RES.lock() else { return };
     let Some(r) = g.as_mut() else { return };
-    let Some(our_set) = write_our_set(d, r, &cs, set_layout) else {
+    let (Some(b2), Some(our_set)) = (cs.w[2], next_set(d, set_layout)) else {
         disable("could not set up the replay descriptor sets");
         return;
     };
+    // the frame's constants and scene, our cleared UI image, our hud-less target
+    fill_set(d, our_set, scene.unwrap_or(p.set), &[0, 1], &[(2, b2.ty, [b2.sampler, r.clear_ui.view, 5]), (3, 3, [0, r.hudless.view, 1])]);
     const COMPUTE: u32 = 0x800;
     const TRANSFER: u32 = 0x1000;
     const TOP: u32 = 0x1;
@@ -975,18 +1030,12 @@ fn replay(p: &Pending, x: u32, y: u32) {
     }
     // hud-less: previous content is irrelevant (fully overwritten); wait for earlier readers (SL)
     image_barrier(d, p.cmd, r.hudless.image, 0, 1, 0, 0x40, ALL, COMPUTE);
-    type FB = unsafe extern "system" fn(usize, u32, u64, u32, u32, *const u64, u32, *const u32);
     type FD = unsafe extern "system" fn(usize, u32, u32, u32);
-    let ours = [our_set];
-    let games = [p.set];
-    // SAFETY: Streamline's (unwrapped) bind/dispatch, valid command buffer in recording state
-    // (we are inside the game's own vkCmdDispatch call on it), same layout, same dynamic offsets.
-    in_sl(|| unsafe {
-        let bind = std::mem::transmute::<usize, FB>(horig(H_BIND_SETS));
-        bind(p.cmd, 1, p.layout, 0, 1, ours.as_ptr(), p.dyn_offsets.len() as u32, p.dyn_offsets.as_ptr());
-        std::mem::transmute::<usize, FD>(horig(H_DISPATCH))(p.cmd, x, y, 1);
-        bind(p.cmd, 1, p.layout, 0, 1, games.as_ptr(), p.dyn_offsets.len() as u32, p.dyn_offsets.as_ptr());
-    });
+    bind_set(p, our_set);
+    // SAFETY: Streamline's (unwrapped) dispatch, valid command buffer in recording state (we are inside
+    // the game's own vkCmdDispatch call on it), the same pipeline.
+    in_sl(|| unsafe { std::mem::transmute::<usize, FD>(horig(H_DISPATCH))(p.cmd, x, y, 1) });
+    bind_set(p, p.set);
     // make the result visible to whatever Streamline does with it (copy or sample)
     image_barrier(d, p.cmd, r.hudless.image, 1, 1, 0x40, 0x20 | 0x800, COMPUTE, ALL);
     let hud = HudImg { image: r.hudless.image, view: r.hudless.view, fmt: 64, layout: 1, usage: 0x01 | 0x04 | 0x08 };
@@ -1304,10 +1353,40 @@ fn sdr_watch() {
     }
 }
 
-/// Only while it can matter: SDR swap-chain, HUD separation on, frame generation selected, and
-/// not yet copied this frame.
+/// HDR, for the log: how often a known composite set was bound, and the size of the last dispatch with
+/// one that was not the composite's (x, y, z)
+static SEEN_BINDS: AtomicU32 = AtomicU32::new(0);
+static SEEN_SIZE: AtomicU64 = AtomicU64::new(0);
+/// The same as `sdr_watch` for HDR.
+fn hdr_watch() {
+    static MISSED: AtomicU32 = AtomicU32::new(0);
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if SWAP.format() != 64 || !separating() {
+        return;
+    }
+    if current().is_some() {
+        MISSED.store(0, Relaxed);
+        return;
+    }
+    let missed = MISSED.fetch_add(1, Relaxed) + 1;
+    if missed == 1 {
+        SEEN_BINDS.store(0, Relaxed);
+        SEEN_SIZE.store(0, Relaxed);
+    }
+    if (missed == 300 || missed == 3000) && LINES.fetch_add(1, Relaxed) < 10 {
+        let ((w, h), size) = (SWAP.size(), SEEN_SIZE.load(Relaxed));
+        let (sets, found, views) = track(|t| (t.sets.len(), t.generation, t.views.len())).unwrap_or_default();
+        log(&format!(
+            "FG-HUD: HDR: no hud-less image for {missed} frames. Composite sets known: {sets} ({found} found so far, {views} views), bound {} times, last dispatch of another size {}x{}x{}; swap-chain {w}x{h}",
+            SEEN_BINDS.load(Relaxed), size >> 32, size >> 16 & 0xffff, size & 0xffff
+        ));
+    }
+}
+
+/// Only while it can matter: SDR swap-chain, somebody wants the picture without UI, and it was not
+/// there yet this frame.
 fn sdr_armed() -> bool {
-    let armed = SDR.load(Relaxed) && !disabled() && SDR_DONE.load(Relaxed) != FRAME_NO.load(Relaxed) && effective_backend() != Backend::Off;
+    let armed = SDR.load(Relaxed) && SDR_DONE.load(Relaxed) != FRAME_NO.load(Relaxed) && (separating() || super::nr::on());
     if armed {
         SEEN_PASSES.fetch_add(1, Relaxed);
     }
@@ -1402,6 +1481,12 @@ fn capture(cmd: usize, img: u64, load: u32, layout: u32) {
     let prev = SDR_DONE.load(Relaxed);
     if prev == frame || SDR_DONE.compare_exchange(prev, frame, SeqCst, Relaxed).is_err() {
         return; // another pass of this frame already took it
+    }
+    if super::nr::on() && SWAP.has_dst.load(Relaxed) {
+        let _ = catch_unwind(|| super::nr::sdr(cmd, img, layout, w, h, bb.fmt));
+    }
+    if !separating() {
+        return;
     }
     if FRAME_NO.load(Relaxed) < RES_RETRY_AT.load(Relaxed) {
         return;
