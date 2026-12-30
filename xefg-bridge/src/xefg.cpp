@@ -11,6 +11,10 @@
 #include <cstring>
 #include <string>
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
 #define XELL_FNS(X) \
     X(xellD3D12CreateContext) X(xellDestroyContext) X(xellSetSleepMode) X(xellSleep) X(xellAddMarkerData)
 #define XEFG_FNS(X) \
@@ -43,6 +47,52 @@ void xefg_log(const char* message, xefg_swapchain_logging_level_t level, void* u
     }
 }
 
+// Below this many rendered frames per second XeLL's own limit is too low on Intel Arc: by one refresh
+// of the screen per rendered frame (measured on an Arc 140V: wrong at 25 and less, exact from 27.5 on).
+constexpr uint32_t kXellLimitFrom = 30;
+
+// Whether the bridge limits itself instead of XeLL. `images`: shown per rendered frame.
+constexpr bool limits_itself(uint32_t fps, uint32_t images) { return fps && fps < kXellLimitFrom * images; }
+static_assert(limits_itself(48, 2) && limits_itself(72, 3) && limits_itself(90, 4));
+static_assert(!limits_itself(60, 2) && !limits_itself(90, 3) && !limits_itself(120, 4) && !limits_itself(0, 4));
+
+// A frame limit of our own: wait() returns `images` / `fps` seconds after the time it returned before.
+class Limiter {
+public:
+    Limiter() : timer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)) {
+        QueryPerformanceFrequency(&freq);
+    }
+    ~Limiter() { if (timer) CloseHandle(timer); }
+    Limiter(const Limiter&) = delete;
+    Limiter& operator=(const Limiter&) = delete;
+
+    void wait(uint32_t fps, uint32_t images) {
+        const int64_t period = freq.QuadPart * images / fps;
+        int64_t t = now();
+        // the start of the next frame counts from the planned one: a little too late once does not add up
+        const int64_t due = last + period;
+        if (!last || t - due > period / 4 || due - t > period) { last = t; return; }
+        last = due;
+        // the timer up to the last millisecond, it can be late
+        const int64_t coarse = (due - t) * 10'000'000 / freq.QuadPart - 10'000;
+        LARGE_INTEGER in{};
+        in.QuadPart = -coarse;  // negative: from now on, in 100 ns
+        if (coarse > 0 && timer && SetWaitableTimer(timer, &in, 0, nullptr, nullptr, FALSE))
+            WaitForSingleObject(timer, 1000);
+        while ((t = now()) < due) {
+            if (due - t > freq.QuadPart / 500) Sleep(1);  // no timer (Windows before 10 1803)
+            else YieldProcessor();
+        }
+    }
+    void reset() { last = 0; }
+
+private:
+    static int64_t now() { LARGE_INTEGER t{}; QueryPerformanceCounter(&t); return t.QuadPart; }
+    HANDLE timer{};
+    LARGE_INTEGER freq{};
+    int64_t last{};  // when the last frame should have started
+};
+
 }  // namespace
 
 struct Xefg::Impl {
@@ -55,6 +105,11 @@ struct Xefg::Impl {
     xefg_swapchain_handle_t fg{};
     uint32_t interpolated{1};
     uint32_t limit{};         // frame limit, as last asked for
+    uint32_t limitImages{1};  // and the images per rendered frame it was set for
+    Limiter limiter;          // game thread
+    bool ownLimit{};          // it limits, not XeLL
+    std::atomic<uint32_t> images{1};  // shown per rendered frame now
+    std::atomic<int64_t> limiterTicks{};  // its waits since the last status line
     int limitLines{};
     uint32_t maxInterpolated{1};
     std::atomic<bool> submitted{false};  // the game has handed this frame's first work to the GPU
@@ -97,6 +152,7 @@ struct Xefg::Impl {
         const int r = xefgSwapChainSetEnabled(fg, on ? 1 : 0);
         check("xefgSwapChainSetEnabled", r);
         if (r >= 0) enabled = on;
+        images = enabled ? interpolated + 1 : 1;
         static int n = 0;
         if (n++ < 20) say(log, "generated images %s (rc %d)", on ? "on" : "off", r);
     }
@@ -198,22 +254,35 @@ bool Xefg::init(ID3D12CommandQueue* queue, IDXGIFactory2* factory, HWND hwnd,
 
 bool Xefg::broken() const { return p->broken; }
 
-uint32_t Xefg::limit() const { return p->limit; }
+// `interpolated` = 0: no frame data, the mode stays as it is
+uint32_t Xefg::imagesFor(uint32_t interpolated) const {
+    return interpolated ? std::min(interpolated, p->maxInterpolated) + 1 : p->limitImages;
+}
 
-void Xefg::setLimit(uint32_t fps) {
+bool Xefg::limitIs(uint32_t fps, uint32_t interpolated) const {
+    const uint32_t images = imagesFor(interpolated);
+    return p->limit == fps && (images == p->limitImages || limits_itself(fps, images) == p->ownLimit);
+}
+
+void Xefg::setLimit(uint32_t fps, uint32_t interpolated) {
     Impl& s = *p;
     if (!s.ready) return;
+    s.limitImages = imagesFor(interpolated);
     s.limit = fps;
     const bool valid = fps >= 20 && fps <= 1000;
     xell_sleep_params_t sleep{};
     sleep.bLowLatencyMode = 1;
+    s.ownLimit = valid && limits_itself(fps, s.limitImages);
+    s.limiter.reset();
     // XeLL counts the generated images itself: the value is for the images shown
-    sleep.minimumIntervalUs = valid ? 1000000u / fps : 0;
+    sleep.minimumIntervalUs = valid && !s.ownLimit ? 1000000u / fps : 0;
     const int r = s.xellSetSleepMode(s.xell, &sleep);
     s.check("xellSetSleepMode", r);
     if (s.limitLines >= 40) return;
     ++s.limitLines;
-    if (valid) say(s.log, "frame limit %u/s (rc %d)", fps, r);
+    if (s.ownLimit) say(s.log, "frame limit %u/s, by the mod: %.1f rendered/s are too few for XeLL's (rc %d)", fps,
+                        static_cast<double>(fps) / s.limitImages, r);
+    else if (valid) say(s.log, "frame limit %u/s (rc %d)", fps, r);
     else if (fps) say(s.log, "frame limit %u ignored (allowed: 20 to 1000)", fps);
     else say(s.log, "frame limit off (rc %d)", r);
 }
@@ -351,7 +420,7 @@ void Xefg::afterPresent(uint32_t id) {
                               static_cast<unsigned long long>(s.rendered));
         }
     }
-    if (s.rendered == 1 || s.rendered == 120 || s.rendered % 600 == 0) {
+    if (s.rendered == 1 || s.rendered == 120 || s.rendered == 240 || s.rendered % 600 == 0) {
         const ULONGLONG now = GetTickCount64();
         const double sec = (now - s.since) / 1000.0;
         say(s.log, "status: %llu frames from the game, %llu shown, %llu with depth/motion, %llu without HUD, %.1f rendered/s, %.1f shown/s",
@@ -359,8 +428,9 @@ void Xefg::afterPresent(uint32_t id) {
             static_cast<unsigned long long>(s.withData), static_cast<unsigned long long>(s.withHud),
             sec > 0 ? (s.rendered - s.lastRendered) / sec : 0.0, sec > 0 ? (s.output - s.lastOutput) / sec : 0.0);
         const double n = static_cast<double>(std::max<uint64_t>(s.rendered - s.lastRendered, 1));
-        say(s.log, "per rendered frame: XeLL waits %.2f ms, Present takes %.2f ms",
-            s.sleepTicks.exchange(0) * 1000.0 / s.freq.QuadPart / n, s.presentMs / n);
+        say(s.log, "per rendered frame: XeLL waits %.2f ms, the mod's frame limit %.2f ms, Present takes %.2f ms",
+            s.sleepTicks.exchange(0) * 1000.0 / s.freq.QuadPart / n,
+            s.limiterTicks.exchange(0) * 1000.0 / s.freq.QuadPart / n, s.presentMs / n);
         const uint32_t early = s.early.exchange(0), others = s.others.exchange(0);
         const double ticks = static_cast<double>(s.earlyTicks.exchange(0));
         say(s.log, "XeLL: first submit seen in %.0f %% of the frames, %.2f ms before Present; %.2f submits per frame on other queues before it; limit %u/s",
@@ -375,8 +445,12 @@ void Xefg::afterPresent(uint32_t id) {
 void Xefg::pace() {
     Impl& s = *p;
     if (!s.ready) return;
-    LARGE_INTEGER a{}, b{};
+    LARGE_INTEGER begin{}, a{}, b{};
+    QueryPerformanceCounter(&begin);
+    // before xellSleep, as Intel's guide says for a limiter of one's own
+    if (s.ownLimit) s.limiter.wait(s.limit, s.images);
     QueryPerformanceCounter(&a);
+    s.limiterTicks += a.QuadPart - begin.QuadPart;
     ++s.id;
     s.check("xellSleep", s.xellSleep(s.xell, s.id));
     s.marker(XELL_SIMULATION_START);

@@ -1192,9 +1192,10 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
             bool data = result == VK_SUCCESS && fetch_data(queue, *sw, sw->slots[i], frame);
             // after fetch_data, where ens-fg set the limit. XeLL wants the GPU to be idle for this.
             const uint32_t limit = g_limit.load();
-            if (result == VK_SUCCESS && s.presenter->fg && s.presenter->fg->limit() != limit) {
+            const uint32_t generated = data ? frame.interpolated : 0;
+            if (result == VK_SUCCESS && s.presenter->fg && !s.presenter->fg->limitIs(limit, generated)) {
                 wait_presenter_idle();
-                s.presenter->fg->setLimit(limit);
+                s.presenter->fg->setLimit(limit, generated);
             }
             if (result == VK_SUCCESS &&
                 (family == s.queues.end() || !record_copy(*sw, sw->slots[i], family->second, data ? &frame : nullptr))) {
@@ -1259,7 +1260,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
     }
     if (result == VK_NOT_READY) return n_present(queue, info);
     const auto wait = Clock::now();
-    if (pace) pace->pace();  // XeLL waits here, without holding the lock
+    if (pace) pace->pace();  // the frame limit and XeLL wait here, without holding the lock
     const auto end = Clock::now();
     g_waitUs = us(end - wait);
     g_presentUs = us(end - begin);

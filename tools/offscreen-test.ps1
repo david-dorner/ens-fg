@@ -67,6 +67,11 @@ $cases = @(
     @{ Name = "off"; Lane = 2; Uncounted = $true; Frames = 300; Ini = , "frame_generation=0"; Never = "status: \d+ frames", "FSR: generating", "presented/frame=[2-6]" }
     @{ Name = "noxess"; Lane = 3; Frames = 300; Ini = "fg_backend=3", "xess=0"; Never = "status: \d+ frames", "XeFG: unlocker" }
     @{ Name = "limit"; Lane = 2; Frames = 650; Ini = "fg_backend=3", "fg_mode=2", "xefg_limit=120"; Want = $x2, "status: 600 .* 1(0\d|1\d|2[0-2])\.\d shown/s" }
+    # 24 and 12 rendered frames per second: the bridge limits, not XeLL; also after changes of the frame generation
+    @{ Name = "lowlimit"; Lane = 2; Frames = 260; Ini = "fg_backend=3", "fg_mode=3", "xefg_limit=72", "xess_fg_unlocker=1"
+        Want = "frame limit 72/s, by the mod: 24\.0 rendered/s", "status: 240 .* (69|7[0-3])\.\d shown/s" }
+    @{ Name = "lowcycle"; Lane = 1; Frames = 900; Ini = "fg_backend=3", "fg_mode=4", "xefg_limit=48", "xess_fg_unlocker=1", "fg_test_cycle=150"
+        Want = "frame limit 48/s, by the mod: 12\.0 rendered/s", $x4, "TEST: XeSS FG -> DLSS FG", "TEST: Off -> XeSS FG" }
     @{ Name = "hdr"; Lane = 3; Frames = 700; Ini = "fg_backend=1", "fg_mode=3"; Mode = "hdr", "rgba"; Want = , "FG: state rc=0 .*presented/frame=3" }
     @{ Name = "paced"; Lane = 3; Frames = 260; Ini = "fg_backend=1", "fg_mode=5"; Mode = "hdr", "rgba"; Env = @{ FRAME_MS = "27" }
         Want = "presented/frame=5", $uiAll; Never = , "flip metering" }

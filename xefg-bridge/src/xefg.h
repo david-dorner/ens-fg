@@ -32,17 +32,20 @@ public:
     // Before Present: tag the data (frame = nullptr: none for this frame).
     uint32_t maxInterpolated() const;
     bool broken() const;             // needs a new output, see SetNumInterpolatedFrames
-    uint32_t limit() const;          // as last asked for
-    void setLimit(uint32_t fps);     // shown images per second, 0 = none; the GPU has to be done
+    // The frame limit in shown images per second, 0 = none. `interpolated`: generated images asked for
+    // with this frame, 0 = no frame data. setLimit() only when limitIs() says no: the GPU has to be done.
+    bool limitIs(uint32_t fps, uint32_t interpolated) const;
+    void setLimit(uint32_t fps, uint32_t interpolated);
     // `id` = frameId() when the game presented; both may run on the present thread.
     void beforePresent(uint32_t id, const EnsxFrame* frame, ID3D12Resource* depth, ID3D12Resource* motion,
                        ID3D12Resource* hudless, uint32_t width, uint32_t height);
     void afterPresent(uint32_t id);
     uint32_t frameId() const;    // the frame the game is working on
     uint32_t lastShown() const;  // images the last present put on the screen (1 = no generated one)
-    void pace();         // after Present: XeLL waits, the next frame begins
+    void pace();         // after Present: the frame limit and XeLL wait, the next frame begins
 
 private:
+    uint32_t imagesFor(uint32_t interpolated) const;
     Xefg() = default;
     struct Impl;
     std::unique_ptr<Impl> p;
