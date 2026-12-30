@@ -107,4 +107,4 @@ jobs:
           curl -sS --fail --retry 3 -m 30 https://api.nexusmods.com/v3/mods/24958054957566/changelogs > saved.json
           jq -e --arg v "$VER" '.data[] | select(.version == $v) | .entries | length > 0' saved.json > /dev/null \
             || { echo "::error::Nexus has no changelog for $VER"; exit 1; }
-          echo "::notice title=One step by hand::Nexus saved the changelog of $VER, but its page may not show it: edit the mod on Nexus, open any older changelog and save it unchanged. Do not add the text again, it would be there twice."
+          echo "::notice title=One step by hand::Nexus saved the changelog of $VER, but its page may not show it: on Nexus, use Add changelog for this version with one new line (for example: More details are listed on GitHub.). Do not paste the uploaded text again, it would be there twice."

@@ -155,7 +155,8 @@ To release: bump `version` in `Cargo.toml`, add a `## [x.y.z]` section to
 builds the zips, publishes a GitHub Release (its notes are the changelog sections since the previous
 tag) and uploads the zip to Nexus Mods. The build fails when one of the sections is missing. The
 Changelogs tab on Nexus may keep showing the old list ([a bug there](https://github.com/Nexus-Mods/upload-action/issues/37)):
-open any older changelog on the mod's edit page and save it unchanged.
+on the mod's edit page, add a changelog with one new line for that version. Saving it refreshes the list.
+Do not paste the uploaded text again, it would be there twice.
 
 ## Credits
 
