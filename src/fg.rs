@@ -82,10 +82,12 @@ pub struct FgCfg {
     /// hidden test switch: every this many frames another frame generation is selected (0 = never)
     pub test_cycle: u32,
     pub test_toggle: u32,
+    /// hidden test switch (hud::w_surface_caps)
+    pub test_own_scaling: bool,
 }
 pub static CFG: OnceLock<FgCfg> = OnceLock::new();
 fn cfg() -> &'static FgCfg {
-    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: Backend::Off, start_mult: 2, dlssg: true, fsr: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess: false, xess_limit: 0, xess_ui: true, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false, test_cycle: 0, test_toggle: 0 })
+    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: Backend::Off, start_mult: 2, dlssg: true, fsr: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess: false, xess_limit: 0, xess_ui: true, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false, test_cycle: 0, test_toggle: 0, test_own_scaling: false })
 }
 /// `xess=0` in the ini: ensxefg_bridge.dll and Intel's DLLs are not loaded.
 pub fn xess_allowed() -> bool {
@@ -132,6 +134,7 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
         test_pause: b("fg_test_pause", false),
         test_cycle: get("fg_test_cycle").and_then(|v| v.parse().ok()).unwrap_or(0),
         test_toggle: get("fg_test_toggle").and_then(|v| v.parse().ok()).unwrap_or(0),
+        test_own_scaling: b("fg_test_own_scaling", false),
     }
 }
 

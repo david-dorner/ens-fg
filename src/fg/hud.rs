@@ -17,6 +17,12 @@
 //! it in render passes that LOAD it. So in SDR the frame without UI exists exactly once: right
 //! before the first render pass that loads a back-buffer image. There we copy it into our own
 //! image (same format) = the hud-less colour (section "SDR" below). There is no UI image in SDR.
+//! With a game resolution below the swap-chain's, the driver stretches the picture (present scaling:
+//! the swap-chain has the game's resolution then, nothing differs), or, where the driver cannot
+//! (Intel Arc), the game does: everything above goes into a smaller image of its own that stands in
+//! for the back buffer, and right before the present one vkCmdBlitImage stretches it into the
+//! swap-chain image (0x14102eb30). Our hud-less image is made in the small size then and stretched
+//! by the same blit (section "the game's own scaling" below).
 //! DLSS 5 Neural Rendering (nr.rs) reworks the picture at the same two places, before the hud-less
 //! image is made, so that has it too; it works without frame generation as well.
 //! Every failure just disables this module for the session; depth/MV frame generation keeps
@@ -164,7 +170,9 @@ const H_BEGIN_RP2: usize = 17;
 const H_BEGIN_RP2K: usize = 18;
 const H_BEGIN_R: usize = 19;
 const H_BEGIN_RK: usize = 20;
-static HORIG: [AtomicUsize; 21] = [const { AtomicUsize::new(0) }; 21];
+const H_BLIT: usize = 21;
+const H_SURFACE_CAPS: usize = 22;
+static HORIG: [AtomicUsize; 23] = [const { AtomicUsize::new(0) }; 23];
 fn horig(i: usize) -> usize {
     HORIG[i].load(Acquire)
 }
@@ -197,6 +205,9 @@ pub fn wrap(name: &str, r: Pfn) -> Option<Pfn> {
         "vkCmdBeginRenderPass2KHR" => (H_BEGIN_RP2K, w_begin_rp2k as *const () as usize),
         "vkCmdBeginRendering" => (H_BEGIN_R, w_begin_r as *const () as usize),
         "vkCmdBeginRenderingKHR" => (H_BEGIN_RK, w_begin_rk as *const () as usize),
+        // a game resolution below the swap-chain's, stretched by the game
+        "vkCmdBlitImage" => (H_BLIT, w_blit as *const () as usize),
+        "vkGetPhysicalDeviceSurfaceCapabilities2KHR" if super::cfg().test_own_scaling => (H_SURFACE_CAPS, w_surface_caps as *const () as usize),
         _ => return None,
     };
     // our own function (another layer handed one of ours back): wrapping it would loop
@@ -223,8 +234,9 @@ unsafe extern "system" fn w_create_view(dev: usize, ci: *const c_void, alloc: *c
             if view != 0 && safe_read(ci as usize, &mut b) && u32_at(&b, 0) == 15 {
                 sdr_note_view(view, u64_at(&b, 0x18));
                 let fmt = u32_at(&b, 0x24);
-                // only the formats the composite uses
-                if matches!(fmt, 37 | 64 | 97) {
+                // only the formats the composite uses, and the swap-chain's (an image that stands in for
+                // the back buffer is known as one only later)
+                if matches!(fmt, 37 | 64 | 97) || fmt == SWAP.format() {
                     track(|t| {
                         if t.views.len() < 100_000 {
                             t.views.insert(view, ViewInfo { image: u64_at(&b, 0x18), format: fmt });
@@ -539,13 +551,15 @@ unsafe extern "system" fn w_bind_pipeline(cmd: usize, bp: u32, pipeline: u64) {
 
 unsafe extern "system" fn w_dispatch(cmd: usize, x: u32, y: u32, z: u32) {
     type F = unsafe extern "system" fn(usize, u32, u32, u32);
+    let bound = if pending_has(cmd) { pending_get(cmd) } else { None };
+    // the picture's size; `small`: it goes into the image that stands in for the back buffer
+    let (w, h, small) = bound.as_ref().map(composite_size).unwrap_or_default();
     // FPS overlay: drawn into the game's UI image right before the composite reads it, so it is
-    // composited like the HUD and tagged as UI for frame generation.
-    if pending_has(cmd) && super::overlay::visible() {
-        let (w, h) = SWAP.size();
+    // composited like the HUD and tagged as UI for frame generation. (Not into a picture that gets
+    // stretched: the overlay goes into the swap-chain image then.)
+    if let Some(p) = bound.filter(|_| !small && super::overlay::visible()) {
         if z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8) {
             let _ = catch_unwind(|| {
-                let p = pending_get(cmd)?;
                 let (ui_img, layout) = track(|t| {
                     let cs = t.sets.iter().find(|c| c.set == p.set)?;
                     let w2 = cs.w[2]?;
@@ -559,7 +573,6 @@ unsafe extern "system" fn w_dispatch(cmd: usize, x: u32, y: u32, z: u32) {
         }
     }
     let pending = if pending_has(cmd) { pending_take(cmd) } else { None };
-    let (w, h) = SWAP.size();
     let seen = pending.is_some();
     let composite = pending.filter(|_| z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8));
     if seen && composite.is_none() {
@@ -570,12 +583,22 @@ unsafe extern "system" fn w_dispatch(cmd: usize, x: u32, y: u32, z: u32) {
     // SAFETY: Streamline's vkCmdDispatch, original arguments.
     unsafe { std::mem::transmute::<usize, F>(horig(H_DISPATCH))(cmd, x, y, z) };
     if let Some(p) = composite {
-        if separating() && catch_unwind(AssertUnwindSafe(|| replay(&p, ours, x, y))).is_err() {
+        if separating() && catch_unwind(AssertUnwindSafe(|| replay(&p, ours, (w, h, small)))).is_err() {
             disable("panic in replay (caught)");
         }
         if ours.is_some() {
             bind_set(&p, p.set);
         }
+    }
+}
+
+/// The size of the image a composite set writes: the swap-chain's, or that of the image that stands in
+/// for the back buffer (then with true).
+fn composite_size(p: &Pending) -> (u32, u32, bool) {
+    let image = track(|t| t.views.get(&t.sets.iter().find(|c| c.set == p.set)?.w[3]?.view).map(|v| v.image)).flatten();
+    match image.and_then(stand_in) {
+        Some(s) => (s.w, s.h, true),
+        None => (SWAP.size().0, SWAP.size().1, false),
     }
 }
 
@@ -635,6 +658,7 @@ pub(super) struct Dev {
     pub(super) update_buffer: usize,
     pub(super) copy_buf_img: usize,
     copy_image: usize,
+    blit: usize,
 }
 static DEV: OnceLock<Option<Dev>> = OnceLock::new();
 pub(super) fn dev() -> Option<&'static Dev> {
@@ -664,8 +688,9 @@ pub(super) fn dev() -> Option<&'static Dev> {
             update_buffer: g(c"vkCmdUpdateBuffer"),
             copy_buf_img: g(c"vkCmdCopyBufferToImage"),
             copy_image: g(c"vkCmdCopyImage"),
+            blit: g(c"vkCmdBlitImage"),
         };
-        let all = [v.create_image, v.destroy_image, v.mem_req, v.alloc_mem, v.free_mem, v.bind_mem, v.create_view, v.destroy_view, v.create_pool, v.alloc_sets, v.clear, v.barrier, v.create_buffer, v.buf_req, v.bind_buf, v.update_buffer, v.copy_buf_img, v.copy_image];
+        let all = [v.create_image, v.destroy_image, v.mem_req, v.alloc_mem, v.free_mem, v.bind_mem, v.create_view, v.destroy_view, v.create_pool, v.alloc_sets, v.clear, v.barrier, v.create_buffer, v.buf_req, v.bind_buf, v.update_buffer, v.copy_buf_img, v.copy_image, v.blit];
         if all.contains(&0) || GET_MEM_PROPS.load(SeqCst) == 0 || crate::fg::PHYS_DEV.load(SeqCst) == 0 {
             log(&format!("FG-HUD: device functions missing ({all:x?}, memprops {:#x})", GET_MEM_PROPS.load(SeqCst)));
             return None;
@@ -689,7 +714,13 @@ struct Res {
     hudless: Img,
     clear_ui: Img,
     ui_cleared: bool,
-    retired: Vec<(u64, Img)>, // (frame to free at, image)
+}
+/// images of ours the GPU may still use: (frame to free at, image)
+static RETIRED: Mutex<Vec<(u64, Img)>> = Mutex::new(Vec::new());
+fn retire(images: &[Img]) {
+    if let Ok(mut g) = RETIRED.lock() {
+        g.extend(images.iter().map(|i| (FRAME_NO.load(Relaxed) + 16, *i)));
+    }
 }
 /// up to 2 sets per frame (Neural Rendering's and the replay's)
 const RING: usize = 24;
@@ -806,13 +837,11 @@ pub fn on_present() {
     let n = FRAME_NO.fetch_add(1, Relaxed) + 1;
     let _ = catch_unwind(|| {
         let Some(d) = dev() else { return };
-        if let Ok(mut g) = RES.lock() {
-            if let Some(r) = g.as_mut() {
-                let (old, keep): (Vec<_>, Vec<_>) = r.retired.drain(..).partition(|(at, _)| *at <= n);
-                r.retired = keep;
-                for (_, i) in old {
-                    free_img(d, i);
-                }
+        if let Ok(mut g) = RETIRED.lock() {
+            let (old, keep): (Vec<_>, Vec<_>) = g.drain(..).partition(|(at, _)| *at <= n);
+            *g = keep;
+            for (_, i) in old {
+                free_img(d, i);
             }
         }
     });
@@ -835,15 +864,11 @@ fn ensure_res(d: &Dev, w: u32, h: u32, fmt: u32) -> bool {
         return false;
     };
     // the old ones are only given up now: after a failure above they stay known (and freed later)
-    let retire_at = FRAME_NO.load(Relaxed) + 16;
-    let mut retired = Vec::new();
     if let Some(old) = g.take() {
-        retired = old.retired;
-        retired.push((retire_at, old.hudless));
-        retired.push((retire_at, old.clear_ui));
+        retire(&[old.hudless, old.clear_ui]);
     }
     log(&format!("FG-HUD: hud-less target {w}x{h} format {fmt} ({}) + transparent UI image created", if fmt == 64 { "HDR" } else { "SDR" }));
-    *g = Some(Res { w, h, fmt, hudless, clear_ui, ui_cleared: false, retired });
+    *g = Some(Res { w, h, fmt, hudless, clear_ui, ui_cleared: false });
     true
 }
 
@@ -955,13 +980,12 @@ fn fill_set(d: &Dev, set: u64, from: u64, copied: &[u32], images: &[(u32, u32, [
 }
 
 /// Right after the game's composite: once more without the UI, into our image. `scene` = the set that
-/// composite was done with instead of the game's own (Neural Rendering).
-fn replay(p: &Pending, scene: Option<u64>, x: u32, y: u32) {
+/// composite was done with instead of the game's own (Neural Rendering). `size`: `composite_size`.
+fn replay(p: &Pending, scene: Option<u64>, (w, h, small): (u32, u32, bool)) {
     let Some(d) = dev() else {
         disable("device functions unavailable");
         return;
     };
-    let (w, h) = SWAP.size();
     if FRAME_NO.load(Relaxed) < RES_RETRY_AT.load(Relaxed) {
         return; // the hud-less target failed recently: no HUD tags until the retry
     }
@@ -1034,12 +1058,16 @@ fn replay(p: &Pending, scene: Option<u64>, x: u32, y: u32) {
     bind_set(p, our_set);
     // SAFETY: Streamline's (unwrapped) dispatch, valid command buffer in recording state (we are inside
     // the game's own vkCmdDispatch call on it), the same pipeline.
-    in_sl(|| unsafe { std::mem::transmute::<usize, FD>(horig(H_DISPATCH))(p.cmd, x, y, 1) });
+    in_sl(|| unsafe { std::mem::transmute::<usize, FD>(horig(H_DISPATCH))(p.cmd, w.div_ceil(8), h.div_ceil(8), 1) });
     bind_set(p, p.set);
     // make the result visible to whatever Streamline does with it (copy or sample)
     image_barrier(d, p.cmd, r.hudless.image, 1, 1, 0x40, 0x20 | 0x800, COMPUTE, ALL);
     let hud = HudImg { image: r.hudless.image, view: r.hudless.view, fmt: 64, layout: 1, usage: 0x01 | 0x04 | 0x08 };
     drop(g);
+    if small {
+        note_small(hud, cs.w[2].map(|w| (ui_img, w.view)));
+        return;
+    }
     publish(hud);
     super::tag_hud(p.cmd, hud, ui_img, cs.w[2].map(|w| w.view).unwrap_or(0), w, h);
 }
@@ -1190,7 +1218,8 @@ pub(super) fn forget_backbuffer(image: u64) {
         g.retain(|b| b.image != image);
         g.len() != n
     });
-    if known.unwrap_or(false) {
+    let stood_in = image != 0 && STAND_IN.lock().is_ok_and(|mut g| g.take_if(|s| s.image == image).is_some());
+    if known.unwrap_or(false) || stood_in {
         for (view, img) in BB_VIEWS.iter().zip(&BB_VIEW_IMG) {
             if img.load(SeqCst) == image {
                 img.store(0, SeqCst);
@@ -1202,11 +1231,15 @@ pub(super) fn forget_backbuffer(image: u64) {
 
 /// Is it an image of the game's swap-chain?
 pub(super) fn is_backbuffer(image: u64) -> bool {
-    bb_image(image).is_some()
+    swap_image(image).is_some()
 }
 
-fn bb_image(image: u64) -> Option<BbImage> {
+fn swap_image(image: u64) -> Option<BbImage> {
     BB.lock().ok()?.iter().find(|b| b.image == image).copied()
+}
+/// An image the game's picture ends in: the swap-chain's, or the one that stands in for them.
+fn bb_image(image: u64) -> Option<BbImage> {
+    swap_image(image).or_else(|| stand_in(image))
 }
 
 fn sdr_note_view(view: u64, image: u64) {
@@ -1306,9 +1339,16 @@ unsafe extern "system" fn w_create_fb(dev: usize, ci: *const c_void, alloc: *con
             }
             let (n, pa) = (u32_at(&b, 0x20).min(16) as usize, u64_at(&b, 0x28) as usize);
             let views: Vec<u64> = (0..n).filter_map(|k| safe_read_u64(pa + k * 8)).collect();
-            if views.len() == n && views.iter().any(|v| slot_has(&BB_VIEWS, *v).is_some()) {
+            if views.len() != n {
+                return;
+            }
+            let ours = views.iter().any(|v| slot_has(&BB_VIEWS, *v).is_some());
+            if ours {
                 slot_put(&BB_FBS, fb);
-                sdr_track(|t| t.fbs.insert(fb, views));
+            }
+            // of an image that may turn out to stand in for the back buffer (note_stand_in)
+            if ours || track(|t| views.iter().any(|v| t.views.get(v).is_some_and(|i| i.format == SWAP.format()))) == Some(true) {
+                sdr_track(|t| if ours || t.fbs.len() < 4096 { t.fbs.insert(fb, views) } else { None });
             }
         });
     }
@@ -1316,10 +1356,8 @@ unsafe extern "system" fn w_create_fb(dev: usize, ci: *const c_void, alloc: *con
 }
 unsafe extern "system" fn w_destroy_fb(dev: usize, fb: u64, alloc: *const c_void) {
     let _ = catch_unwind(|| {
-        if slot_has(&BB_FBS, fb).is_some() {
-            slot_clear(&BB_FBS, fb);
-            sdr_track(|t| t.fbs.remove(&fb));
-        }
+        slot_clear(&BB_FBS, fb);
+        sdr_track(|t| t.fbs.remove(&fb));
         slot_clear(&IMAGELESS_FBS, fb);
     });
     type F = unsafe extern "system" fn(usize, u64, *const c_void);
@@ -1352,8 +1390,8 @@ fn sdr_watch() {
         let l: Vec<u32> = SEEN_LOADS.iter().map(|c| c.load(Relaxed)).collect();
         let ((w, h), known) = (SWAP.size(), BB.lock().map(|g| g.iter().map(|b| format!("{}x{} format {}", b.w, b.h, b.fmt)).collect::<Vec<_>>()).unwrap_or_default());
         log(&format!(
-            "FG-HUD: SDR: no hud-less image for {missed} frames. Render passes begun: {}, on a back buffer: {} load, {} clear, {} don't care, {} other. Known: {} views, {} framebuffers, {} without images; swap-chain {w}x{h}, back buffers [{}]",
-            SEEN_PASSES.load(Relaxed), l[0], l[1], l[2], l[3], used(&BB_VIEWS), used(&BB_FBS), used(&IMAGELESS_FBS), known.join(", ")
+            "FG-HUD: SDR: no hud-less image for {missed} frames. Render passes begun: {}, on a back buffer: {} load, {} clear, {} don't care, {} other. Known: {} views, {} framebuffers, {} without images; swap-chain {w}x{h}, back buffers [{}], the game stretches {:?}",
+            SEEN_PASSES.load(Relaxed), l[0], l[1], l[2], l[3], used(&BB_VIEWS), used(&BB_FBS), used(&IMAGELESS_FBS), known.join(", "), stand_in_size()
         ));
     }
 }
@@ -1382,8 +1420,8 @@ fn hdr_watch() {
         let ((w, h), size) = (SWAP.size(), SEEN_SIZE.load(Relaxed));
         let (sets, found, views) = track(|t| (t.sets.len(), t.generation, t.views.len())).unwrap_or_default();
         log(&format!(
-            "FG-HUD: HDR: no hud-less image for {missed} frames. Composite sets known: {sets} ({found} found so far, {views} views), bound {} times, last dispatch of another size {}x{}x{}; swap-chain {w}x{h}",
-            SEEN_BINDS.load(Relaxed), size >> 32, size >> 16 & 0xffff, size & 0xffff
+            "FG-HUD: HDR: no hud-less image for {missed} frames. Composite sets known: {sets} ({found} found so far, {views} views), bound {} times, last dispatch of another size {}x{}x{}; swap-chain {w}x{h}, the game stretches {:?}",
+            SEEN_BINDS.load(Relaxed), size >> 32, size >> 16 & 0xffff, size & 0xffff, stand_in_size()
         ));
     }
 }
@@ -1477,7 +1515,9 @@ fn capture(cmd: usize, img: u64, load: u32, layout: u32) {
         return; // the game clears / overwrites the back buffer here: not the UI yet
     }
     let Some(bb) = bb_image(img) else { return };
-    let (w, h) = SWAP.size();
+    // the image that stands in for the back buffer has a size of its own
+    let small = !is_backbuffer(img);
+    let (w, h) = if small { (bb.w, bb.h) } else { SWAP.size() };
     if layout == LAYOUT_UNDEFINED || layout == LAYOUT_PREINIT || bb.w != w || bb.h != h || w == 0 {
         sdr_skip(&format!("back buffer {img:#x} {}x{} layout {layout} (swap-chain {w}x{h})", bb.w, bb.h));
         return;
@@ -1487,7 +1527,7 @@ fn capture(cmd: usize, img: u64, load: u32, layout: u32) {
     if prev == frame || SDR_DONE.compare_exchange(prev, frame, SeqCst, Relaxed).is_err() {
         return; // another pass of this frame already took it
     }
-    if super::nr::on() && SWAP.has_dst.load(Relaxed) {
+    if super::nr::on() && (if small { image_info(img).is_some_and(|i| i.usage & 2 != 0) } else { SWAP.has_dst.load(Relaxed) }) {
         let _ = catch_unwind(|| super::nr::sdr(cmd, img, layout, w, h, bb.fmt));
     }
     if !separating() {
@@ -1544,12 +1584,245 @@ fn capture(cmd: usize, img: u64, load: u32, layout: u32) {
     image_barrier(d, cmd, img, 6, layout, T_READ, MEM_R | MEM_W, TRANSFER, ALL);
     image_barrier(d, cmd, hud.image, 7, 5, T_WRITE, SHADER_READ | T_READ, TRANSFER, ALL);
     let hi = HudImg { image: hud.image, view: hud.view, fmt: bb.fmt, layout: 5, usage: 0x01 | 0x02 | 0x04 };
-    publish(hi);
     static FIRST: AtomicBool = AtomicBool::new(false);
     if !FIRST.swap(true, Relaxed) {
         log(&format!("FG-HUD: SDR: hud-less image copied before the first UI pass ({w}x{h} format {}, back buffer layout {layout})", bb.fmt));
     }
+    if small {
+        note_small(hi, None);
+        return;
+    }
+    publish(hi);
     super::tag_hud(cmd, hi, 0, 0, w, h);
+}
+
+// ------------------------------------------------------------------ the game's own scaling
+// Where the driver has no present scaling, the game draws a lower resolution into one smaller image
+// (0x1410053b0, "scaling intermediate texture") as if it was the back buffer, and stretches it into the
+// swap-chain image in a command buffer of its own at the end of the frame. That blit tells us which
+// image it is; from the next frame on it counts as a back buffer above.
+
+/// The image that stands in for the back buffer: the source of the last such blit.
+static STAND_IN: Mutex<Option<BbImage>> = Mutex::new(None);
+fn stand_in(image: u64) -> Option<BbImage> {
+    STAND_IN.lock().ok()?.filter(|s| s.image == image)
+}
+/// for the log
+fn stand_in_size() -> Option<(u32, u32)> {
+    STAND_IN.lock().ok()?.map(|s| (s.w, s.h))
+}
+/// The hud-less image in the size of the stand-in, the frame (FRAME_NO) it belongs to and, in HDR,
+/// the game's UI image (image, view).
+type Small = (u64, HudImg, Option<(u64, u64)>);
+static SMALL: Mutex<Option<Small>> = Mutex::new(None);
+fn note_small(h: HudImg, ui: Option<(u64, u64)>) {
+    if let Ok(mut g) = SMALL.lock() {
+        *g = Some((FRAME_NO.load(Relaxed), h, ui));
+    }
+}
+/// Our hud-less image in the swap-chain's size: width, height, format, image.
+static STRETCHED: Mutex<Option<(u32, u32, u32, Img)>> = Mutex::new(None);
+
+/// `image` is stretched into the swap-chain: from now on it is treated like a back buffer.
+fn note_stand_in(image: u64) {
+    if image == 0 || is_backbuffer(image) || stand_in(image).is_some() {
+        return;
+    }
+    let Some(i) = image_info(image).filter(|i| i.usage & 1 != 0 && i.w > 0 && i.h > 0) else { return };
+    let old = STAND_IN.lock().ok().and_then(|g| *g);
+    if let Some(old) = old {
+        forget_backbuffer(old.image);
+    }
+    if let Ok(mut g) = STAND_IN.lock() {
+        *g = Some(BbImage { image, w: i.w, h: i.h, fmt: i.format });
+    }
+    // its views and framebuffers were made before anybody knew
+    let views: Vec<u64> = track(|t| t.views.iter().filter(|(_, v)| v.image == image).map(|(v, _)| *v).collect()).unwrap_or_default();
+    views.iter().for_each(|v| sdr_note_view(*v, image));
+    let fbs: Vec<u64> = sdr_track(|t| t.fbs.iter().filter(|(_, b)| b.iter().any(|v| views.contains(v))).map(|(fb, _)| *fb).collect()).unwrap_or_default();
+    for fb in fbs {
+        slot_put(&BB_FBS, fb);
+    }
+    let (w, h) = SWAP.size();
+    log(&format!("FG-HUD: the game stretches its picture itself: {}x{} format {} -> swap-chain {w}x{h} ({} views)", i.w, i.h, i.format, views.len()));
+}
+
+/// VkImageBlit (0x50): srcSubresource @0, srcOffsets @0x10, dstSubresource @0x28, dstOffsets @0x38
+type Region = [u8; 0x50];
+/// Does one of the regions fill a target of this size?
+fn fills(regions: &[Region], w: u32, h: u32) -> bool {
+    regions.iter().any(|r| {
+        let o = |k: usize| u32_at(r, 0x38 + 4 * k);
+        (o(0), o(1), o(3), o(4)) == (0, 0, w, h)
+    })
+}
+
+/// The game has just stretched its picture into a swap-chain image: the same with our hud-less one.
+fn stretch(cmd: usize, regions: &[Region], filter: u32) {
+    let small = SMALL.lock().ok().and_then(|mut g| g.take()).filter(|(frame, ..)| *frame == FRAME_NO.load(Relaxed));
+    let (Some((_, small, ui)), Some(d)) = (small, dev()) else { return };
+    let ((w, h), fmt) = (SWAP.size(), SWAP.format());
+    if FRAME_NO.load(Relaxed) < RES_RETRY_AT.load(Relaxed) {
+        return;
+    }
+    let Ok(mut g) = STRETCHED.lock() else { return };
+    if !g.is_some_and(|(sw, sh, sf, _)| (sw, sh, sf) == (w, h, fmt)) {
+        // TRANSFER_DST | SAMPLED | TRANSFER_SRC
+        let Some(image) = make_image(d, w, h, fmt, 0x02 | 0x04 | 0x01) else {
+            RES_RETRY_AT.store(FRAME_NO.load(Relaxed) + 600, Relaxed);
+            log("FG-HUD: the stretched hud-less image could not be created: retried in ~600 frames");
+            return;
+        };
+        if let Some((.., old)) = g.replace((w, h, fmt, image)) {
+            retire(&[old]);
+        }
+        log(&format!("FG-HUD: hud-less image stretched to {w}x{h} format {fmt} like the game's picture"));
+    }
+    let Some((.., big)) = *g else { return };
+    drop(g);
+    const ALL: u32 = 0x10000;
+    const TRANSFER: u32 = 0x1000;
+    const T_READ: u32 = 0x800;
+    const T_WRITE: u32 = 0x1000;
+    const MEM: u32 = 0x8000 | 0x10000;
+    const SHADER_READ: u32 = 0x20;
+    image_barrier(d, cmd, small.image, small.layout, 6, MEM, T_READ, ALL, TRANSFER);
+    // previous contents irrelevant; wait for last frame's readers (Streamline / FidelityFX)
+    image_barrier(d, cmd, big.image, LAYOUT_UNDEFINED, 7, 0, T_WRITE, ALL, TRANSFER);
+    if !fills(regions, w, h) {
+        // black bars, as on the screen
+        let black = [0f32, 0.0, 0.0, 1.0];
+        let range: [u32; 5] = [1, 0, 1, 0, 1];
+        type FC = unsafe extern "system" fn(usize, u64, u32, *const f32, u32, *const u32);
+        // SAFETY: documented signature; colour/range outlive the call.
+        in_sl(|| unsafe { std::mem::transmute::<usize, FC>(d.clear)(cmd, big.image, 7, black.as_ptr(), 1, range.as_ptr()) });
+        image_barrier(d, cmd, big.image, 7, 7, T_WRITE, T_WRITE, TRANSFER, TRANSFER);
+    }
+    // SAFETY: Streamline's vkCmdBlitImage for this device, on the command buffer the game has just
+    // recorded the same blit on; our images have the sizes and formats of the game's two (which were
+    // good for this blit); the regions outlive the call.
+    in_sl(|| unsafe { std::mem::transmute::<usize, FBlit>(d.blit)(cmd, small.image, 6, big.image, 7, regions.len() as u32, regions.as_ptr() as *const c_void, filter) });
+    image_barrier(d, cmd, small.image, 6, small.layout, T_READ, MEM, TRANSFER, ALL);
+    image_barrier(d, cmd, big.image, 7, 5, T_WRITE, SHADER_READ | T_READ, TRANSFER, ALL);
+    let hi = HudImg { image: big.image, view: big.view, fmt, layout: 5, usage: 0x01 | 0x02 | 0x04 };
+    publish(hi);
+    // DLSS FG alone takes the UI image; without one it has to guess what is see-through, as in SDR
+    let ui = ui.filter(|_| !super::fsr::active() && !super::xefg::owns_output()).and_then(|ui| stretch_ui(d, cmd, ui, regions, w, h));
+    super::tag_hud(cmd, hi, ui.map_or(0, |u| u.image), ui.map_or(0, |u| u.view), w, h);
+}
+
+/// The game's UI image in the swap-chain's size. It cannot be the source of a blit (no TRANSFER_SRC).
+struct BigUi {
+    pipe: super::gpu::Pipe,
+    sampler: u64,
+    size: (u32, u32),
+    img: Option<Img>,
+}
+static BIG_UI: Mutex<Option<BigUi>> = Mutex::new(None);
+static UI_STRETCH_DEAD: AtomicBool = AtomicBool::new(false);
+static UI_STRETCH_SPV: &[u8] = include_bytes!("../../shaders/ui_stretch.spv");
+fn stretch_ui(d: &Dev, cmd: usize, (image, view): (u64, u64), regions: &[Region], w: u32, h: u32) -> Option<Img> {
+    use super::gpu::{self, vk, Desc};
+    let info = image_info(image)?;
+    let o = |k: usize| regions.first().map_or(0, |r| u32_at(r, k));
+    // one region, from the whole picture
+    if UI_STRETCH_DEAD.load(Relaxed) || regions.len() != 1 || (o(0x10), o(0x14), o(0x1c), o(0x20)) != (0, 0, info.w, info.h) {
+        return None;
+    }
+    let to = [o(0x38), o(0x3c), o(0x44), o(0x48)];
+    if to[2] <= to[0] || to[3] <= to[1] || to[2] > w || to[3] > h {
+        return None;
+    }
+    let v = gpu::Vk::get()?;
+    let die = |why: &str| {
+        if !UI_STRETCH_DEAD.swap(true, SeqCst) {
+            log(&format!("FG-HUD: the UI image is not stretched ({why}): DLSS FG goes without it (this session)"));
+        }
+    };
+    let mut g = BIG_UI.lock().ok()?;
+    if g.is_none() {
+        let made = gpu::compute_pipeline(v, "UI stretch", UI_STRETCH_SPV, &[gpu::DT_COMBINED, gpu::DT_STORAGE_IMAGE], 16, RING as u32).zip(gpu::make_sampler(v, true));
+        let Some((pipe, sampler)) = made else {
+            die("no pipeline");
+            return None;
+        };
+        *g = Some(BigUi { pipe, sampler, size: (0, 0), img: None });
+    }
+    let b = g.as_mut()?;
+    if b.img.is_none() || b.size != (w, h) {
+        // TRANSFER_SRC | SAMPLED | STORAGE | COLOR_ATTACHMENT, as `tag_hud` tells Streamline
+        let Some(new) = make_image(d, w, h, 37, 0x01 | 0x04 | 0x08 | 0x10) else {
+            die("no video memory");
+            return None;
+        };
+        retire(b.img.replace(new).as_slice());
+        b.size = (w, h);
+        log(&format!("FG-HUD: the game's UI image is stretched too: {}x{} -> {w}x{h}", info.w, info.h));
+    }
+    let big = b.img?;
+    let set = b.pipe.sets[b.pipe.next % b.pipe.sets.len()];
+    b.pipe.next += 1;
+    gpu::write_set(v, set, &[Desc::Image(0, gpu::DT_COMBINED, b.sampler, view, 5), Desc::Image(1, gpu::DT_STORAGE_IMAGE, 0, big.view, 1)]);
+    let all = Some((gpu::A_MEM_WRITE, gpu::A_SHADER_READ));
+    gpu::barrier(v, cmd, big.image, LAYOUT_UNDEFINED, 1, 0, gpu::A_SHADER_WRITE, gpu::ST_ALL, gpu::ST_COMPUTE, all);
+    vk!(v.bind_pipeline, fn(usize, u32, u64), cmd, 1, b.pipe.pipe);
+    vk!(v.bind_sets, fn(usize, u32, u64, u32, u32, *const u64, u32, usize), cmd, 1, b.pipe.layout, 0, 1, &set, 0, 0);
+    vk!(v.push, fn(usize, u64, u32, u32, u32, *const u32), cmd, b.pipe.layout, 0x20, 0, 16, to.as_ptr());
+    vk!(v.dispatch, fn(usize, u32, u32, u32), cmd, w.div_ceil(8), h.div_ceil(8), 1);
+    gpu::barrier(v, cmd, big.image, 1, 5, gpu::A_SHADER_WRITE, gpu::A_SHADER_READ | gpu::A_MEM_READ, gpu::ST_COMPUTE, gpu::ST_ALL, None);
+    Some(big)
+}
+#[cfg(feature = "testhooks")]
+pub(super) fn test_ui() -> u64 {
+    BIG_UI.lock().ok().and_then(|g| g.as_ref()?.img).map_or(0, |i| i.image)
+}
+
+type FBlit = unsafe extern "system" fn(usize, u64, u32, u64, u32, u32, *const c_void, u32);
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn w_blit(cmd: usize, src: u64, src_layout: u32, dst: u64, dst_layout: u32, n: u32, regions: *const c_void, filter: u32) {
+    // SAFETY: Streamline's vkCmdBlitImage, original arguments.
+    unsafe { std::mem::transmute::<usize, FBlit>(horig(H_BLIT))(cmd, src, src_layout, dst, dst_layout, n, regions, filter) };
+    if !tracking() {
+        return;
+    }
+    let r = catch_unwind(|| {
+        let (w, h) = SWAP.size();
+        if !swap_image(dst).is_some_and(|b| (b.w, b.h) == (w, h)) {
+            return;
+        }
+        note_stand_in(src);
+        if separating() && stand_in(src).is_some() && (1..=4).contains(&n) {
+            let r: Option<Vec<Region>> = (0..n as usize).map(|k| api_read(regions as usize + k * 0x50)).collect();
+            r.inspect(|r| stretch(cmd, r, filter));
+        }
+    });
+    if r.is_err() {
+        disable("panic while stretching (caught)");
+    }
+}
+
+/// fg_test_own_scaling=1: the driver seems to have no present scaling, so the game stretches the picture
+/// itself on every graphics card (as on Intel Arc).
+unsafe extern "system" fn w_surface_caps(pd: usize, info: *const c_void, out: *mut c_void) -> i32 {
+    type F = unsafe extern "system" fn(usize, *const c_void, *mut c_void) -> i32;
+    // SAFETY: the original function and arguments.
+    let r = unsafe { std::mem::transmute::<usize, F>(horig(H_SURFACE_CAPS))(pd, info, out) };
+    // VkSurfaceCapabilities2KHR { sType, pNext @8, .. }
+    let mut next = api_read::<0x10>(out as usize).map_or(0, |b| u64_at(b, 8) as usize);
+    for _ in 0..16 {
+        let Some(b) = api_read::<0x10>(next) else { break };
+        // VkSurfacePresentScalingCapabilitiesEXT: supportedPresentScaling @0x10
+        if u32_at(b, 0) == 1000274001 {
+            // SAFETY: the game's own output structure, which the call above has just filled.
+            unsafe { ((next + 0x10) as *mut u32).write(0) };
+            static ONCE: AtomicBool = AtomicBool::new(false);
+            if !ONCE.swap(true, Relaxed) {
+                log("TEST: the game is told that the driver has no present scaling (fg_test_own_scaling=1)");
+            }
+        }
+        next = u64_at(b, 8) as usize;
+    }
+    r
 }
 
 unsafe extern "system" fn w_begin_rp(cmd: usize, info: *const c_void, contents: u32) {
@@ -1707,5 +1980,28 @@ mod tests {
         assert_eq!(view_image(0x82), Some(0x72));
         sdr_forget_view(0x82);
         forget_backbuffer(0x72);
+    }
+
+    #[test]
+    fn black_bars() {
+        let region = |o: [u32; 6]| {
+            let mut r: Region = [0; 0x50];
+            r[0x38..].chunks_exact_mut(4).zip(o).for_each(|(b, v)| b.copy_from_slice(&v.to_le_bytes()));
+            r
+        };
+        assert!(fills(&[region([0, 0, 0, 1920, 1200, 1])], 1920, 1200));
+        assert!(!fills(&[region([0, 60, 0, 1920, 1140, 1])], 1920, 1200));
+        assert!(!fills(&[], 1920, 1200));
+    }
+
+    #[test]
+    fn an_image_that_stands_in() {
+        *STAND_IN.lock().unwrap() = Some(BbImage { image: 0x91, w: 960, h: 600, fmt: 37 });
+        sdr_note_view(0x92, 0x91);
+        assert_eq!(view_image(0x92), Some(0x91));
+        // the picture ends in it, but nothing of ours is drawn into it as into a swap-chain image
+        assert!(bb_image(0x91).is_some() && !is_backbuffer(0x91));
+        forget_backbuffer(0x91);
+        assert!(bb_image(0x91).is_none() && view_image(0x92).is_none());
     }
 }

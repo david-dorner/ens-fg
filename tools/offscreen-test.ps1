@@ -91,6 +91,26 @@ $cases = @(
     # with every frame generation, which gets the reworked picture without UI
     @{ Name = "nrfg"; Lane = 1; Frames = 1500; Ini = "fg_backend=1", "fg_mode=2", "fg_test_cycle=200", "neural_rendering=1"; Mode = "sdr", "none"; Env = @{ GAME = "1"; RESIZE = "330"; FLIP = "710" }
         Want = "NR: DLSS 5 Neural Rendering runs", "SDR: hud-less image copied", "FG: state rc=0 .*presented/frame=2", "FSR: generating \(frame 32", "hud-less target .* format 64" }
+    # a game resolution below the screen's where the driver cannot scale (Intel Arc): the game stretches a smaller
+    # picture into the swap-chain image itself. "stretched" compares our image without UI with the same blit
+    @{ Name = "ownsdr"; Lane = 2; Frames = 500; Ini = "fg_backend=1", "fg_mode=2"; Mode = "sdr", "none"; Env = @{ GAME = "1"; STANDIN = "1" }
+        Want = "the game stretches its picture itself: 1280x720 format 44 -> swap-chain 1920x1120", "FG: state rc=0 .*presented/frame=2"; Out = "stretched: 1920x1120, off by 0\.00, at most 0, 0 in the bars" }
+    @{ Name = "ownhdr"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=2"; Mode = "hdr", "none"; Env = @{ GAME = "1"; STANDIN = "1" }
+        Want = "the game stretches its picture itself: 1280x720 format 64 -> swap-chain 1920x1120", $x2; Out = "stretched: 1920x1120, off by 0\.\d+, at most [0-2], 0 in the bars" }
+    # DLSS FG in HDR gets the UI image as well
+    @{ Name = "ownui"; Lane = 3; Frames = 400; Ini = "fg_backend=1", "fg_mode=2"; Mode = "hdr", "none"; Env = @{ GAME = "1"; STANDIN = "1" }
+        Want = "UI image is stretched too: 1280x720 -> 1920x1120", "hud-less . UI tagged .1920x1120.*UI usage 0x1d", "FG: state rc=0 .*presented/frame=2"; Out = "stretched UI: at most [0-2] off, not empty" }
+    # and a game resolution above the screen's
+    @{ Name = "ownbigsdr"; Lane = 2; Frames = 500; Ini = "fg_backend=3", "fg_mode=2"; Mode = "sdr", "none"; Env = @{ GAME = "1"; STANDIN = "2" }
+        Want = "the game stretches its picture itself: 1280x720 format 44 -> swap-chain 768x472", $x2; Out = "stretched: 768x472, off by 0\.00, at most 0, 0 in the bars" }
+    @{ Name = "ownbighdr"; Lane = 3; Frames = 500; Ini = "fg_backend=1", "fg_mode=2"; Mode = "hdr", "none"; Env = @{ GAME = "1"; STANDIN = "2" }
+        Want = "the game stretches its picture itself: 1280x720 format 64 -> swap-chain 768x472", "FG: state rc=0 .*presented/frame=2"; Out = "stretched: 768x472, off by 0\.\d+, at most [0-2], 0 in the bars" }
+    @{ Name = "owncycle"; Lane = 1; Frames = 2600; Ini = "fg_backend=1", "fg_mode=2", "fg_test_cycle=200"; Mode = "sdr", "none"; Env = @{ GAME = "1"; STANDIN = "1"; RESIZE = "170"; FLIP = "650" }
+        Want = "FG: state rc=0 .*presented/frame=2", "FSR: generating \(frame 32", "XeSS FG output: .*VkFormat 64", "XeSS FG output: .*VkFormat 44", "stretches its picture itself: .* format 64", "stretches its picture itself: .* format 44" }
+    @{ Name = "ownnr"; Lane = 1; Frames = 500; Ini = "fg_backend=3", "fg_mode=2", "neural_rendering=1"; Mode = "sdr", "none"; Env = @{ GAME = "1"; STANDIN = "1"; PAN = "2" }
+        Want = "NR: DLSS 5 Neural Rendering runs: picture 1280x720 format 44", "NR: 120 pictures done, 0 without", $x2; Out = "stretched: 1920x1120, off by ([1-9]|0\.[1-9]).* 0 in the bars" }
+    @{ Name = "ownnrhdr"; Lane = 2; Frames = 500; Ini = "fg_backend=1", "fg_mode=2", "neural_rendering=1"; Mode = "hdr", "none"; Env = @{ GAME = "1"; STANDIN = "1"; PAN = "2"; HALF = "1" }
+        Want = "NR: DLSS 5 Neural Rendering runs: picture 1280x720 format 97", "NR: 120 pictures done, 0 without", "FG: state rc=0 .*presented/frame=2"; Out = "stretched: 1920x1120, off by ([1-9]|0\.[1-9]).* 0 in the bars" }
     @{ Name = "bridge"; Lane = 1; Exe = "present_test.exe"; Args = "10de 1 160 1 hdr,flip"; Ini = "fg_backend=3", "fg_mode=4", "xess_fg_unlocker=1", "fg_test_cycle=160"; Out = "all steps passed" }
 )
 # in every case but "off"; the summary counts the frames whoever showed them
@@ -130,7 +150,7 @@ function Start-Case($c) {
     $i.UseShellExecute = $false
     $i.CreateNoWindow = $true
     $i.RedirectStandardOutput = $true
-    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP", "FRAME_MS", "ENS_METERING", "ENS_LOST", "SCALING", "DRAG", "SAMENAME", "WINFIRST", "ENS_FSR_FAIL", "GAME", "HALF", "PAN", "MVX", "PIC", "ENS_POOL_FAIL") { $i.EnvironmentVariables.Remove($k) }
+    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP", "FRAME_MS", "ENS_METERING", "ENS_LOST", "SCALING", "DRAG", "SAMENAME", "WINFIRST", "ENS_FSR_FAIL", "GAME", "HALF", "PAN", "MVX", "PIC", "ENS_POOL_FAIL", "STANDIN") { $i.EnvironmentVariables.Remove($k) }
     if ($c.Env) { foreach ($k in $c.Env.Keys) { $i.EnvironmentVariables[$k] = $c.Env[$k] } }
     $c.Process = [System.Diagnostics.Process]::Start($i)
     $c.Text = $c.Process.StandardOutput.ReadToEndAsync()
@@ -183,6 +203,7 @@ try {
     }
     foreach ($c in $again) {
         Write-Host "again, alone: $($c.Name)"
+        if ($Save) { "log", "txt" | ForEach-Object { Move-Item -Force (Join-Path $Save "$($c.Name).$_") (Join-Path $Save "$($c.Name).first.$_") } }
         $c.Late = $false
         Start-Case $c
         $running["alone"] = $c

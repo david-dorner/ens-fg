@@ -4,6 +4,21 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.4.2] - 2026-12-31
+
+### Fixed
+- The HUD flickered or smeared with frame generation when the game's resolution is not the screen's and
+  the graphics driver cannot stretch the picture, as on Intel Arc. The game then stretches it itself, and
+  the mod did not find the picture without the HUD. Neural Rendering was skipped for the same reason.
+  Fixed for HDR on and off and for DLSS FG, FSR FG and XeSS FG. Tested in the game on an RTX 5080 that was
+  made to behave like the Arc driver; not tested on an Arc yet.
+
+### Confirmed
+- The low frame limits with XeSS FG from 1.4.1 work on an Intel Arc 140V: 90 at 3x held for more than
+  half an hour.
+
+Thanks to Krizzel87 for the logs from the Intel Arc.
+
 ## [1.4.1] - 2026-12-30
 
 ### Changed

@@ -1,0 +1,14 @@
+// HDR with a game resolution below the swap-chain's, stretched by the game (src/fg/hud.rs): the game's UI
+// image, stretched like its picture. Transparent outside of `to` (the black bars).
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D small; // linear, clamped to the edge
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D big;
+layout(push_constant) uniform Params { ivec4 to; } pc; // left, top, right, bottom
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, imageSize(big)))) return;
+    bool inside = all(greaterThanEqual(p, pc.to.xy)) && all(lessThan(p, pc.to.zw));
+    vec2 uv = (vec2(p - pc.to.xy) + 0.5) / vec2(pc.to.zw - pc.to.xy);
+    imageStore(big, p, inside ? textureLod(small, uv, 0.0) : vec4(0));
+}

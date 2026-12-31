@@ -36,7 +36,7 @@ To uninstall, delete `Mods\EnshroudedFrameGen` and `vulkan-1.dll`.
 |---|---|
 | DLSS FG 2x | GeForce RTX 40 series or newer; RTX 20 / 30 series with the experimental unlocker |
 | DLSS FG 3x–6x | GeForce RTX 50 series; RTX 20 / 30 / 40 series with the experimental unlocker |
-| FSR FG 2x | a graphics card with a Vulkan driver (AMD / Intel untested) |
+| FSR FG 2x | a graphics card with a Vulkan driver (AMD untested) |
 | XeSS FG 2x | a graphics card with Direct3D 12 |
 | XeSS FG 3x–4x | Intel Arc; other cards with the experimental XeSS FG unlocker (untested on AMD) |
 | XeSS FG 5x–6x | the experimental XeSS FG unlocker (not on Intel cards; untested on AMD) |
@@ -88,6 +88,9 @@ selected frame generation that frame plus the UI. With HDR off, the game draws i
 swap-chain image. The mod copies that image before the first render pass that draws onto it
 each frame, so the copy holds the finished scene without the HUD. Switching HDR in the game
 re-creates the swap chain, and the mod picks the matching path from its colour space.
+When the game's resolution is not the screen's and the driver cannot scale (Intel Arc, for example),
+the game stretches its picture onto the swap-chain image itself. The mod then stretches its HUD-less
+copy the same way.
 
 DLSS 5 Neural Rendering is NGX feature 18 (`nvngx_dlssnr.dll`), used through the NGX core of the
 NVIDIA driver. It gets the finished scene without the HUD plus the depth and motion vectors the game

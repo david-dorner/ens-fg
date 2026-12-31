@@ -655,7 +655,7 @@ pub(super) fn tag_hud(cmd: usize, hudless: hud::HudImg, ui_img: u64, ui_view: u6
             note_err(fr, "slSetTagForFrame(hud-less/UI)", rc);
         } else {
             if fr.hud_frame == 0 {
-                log(&format!("FG-HUD: hud-less + UI tagged ({w}x{h}, hud-less img {:#x} format {}, UI img {ui_img:#x}{}, UI usage {ui_usage:#x})", hudless.image, hudless.fmt, if ui_img == 0 { " (none: SDR)" } else { "" }));
+                log(&format!("FG-HUD: hud-less + UI tagged ({w}x{h}, hud-less img {:#x} format {}, UI img {ui_img:#x}{}, UI usage {ui_usage:#x})", hudless.image, hudless.fmt, if ui_img == 0 { " (none)" } else { "" }));
             }
             fr.hud_frame = fr.n.max(1);
         }

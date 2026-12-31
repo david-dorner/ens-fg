@@ -26,6 +26,21 @@ pub unsafe extern "system" fn ens_test_hud(cmd: usize, image: u64, view: u64, fm
     hud::test_publish(cmd, hud::HudImg { image, view, fmt, layout, usage: 0x0f }, ui, ui_view, w, h);
 }
 
+/// This frame's image without UI as the frame generations get it (0: there is none), and its layout.
+#[no_mangle]
+pub unsafe extern "system" fn ens_test_hudless(layout: *mut u32) -> u64 {
+    let Some(h) = hud::current() else { return 0 };
+    // SAFETY: the test program's variable.
+    unsafe { layout.write(h.layout) };
+    h.image
+}
+
+/// The game's UI image as stretched for DLSS FG (0: there is none), in SHADER_READ_ONLY.
+#[no_mangle]
+pub extern "system" fn ens_test_ui() -> u64 {
+    hud::test_ui()
+}
+
 /// ENS_LOST=n: from the n-th wait for the GPU on, the device counts as lost. ENS_LOST=xess: from the
 /// first wait on after XeSS FG was chosen.
 pub(super) fn lost_device(r: i32) -> i32 {

@@ -1,6 +1,12 @@
 # Changelog for the Nexus Mods page: one section per version, one line per entry, plain text.
 # .github/workflows/nexus.yml uploads the section of the released version.
 
+## 1.4.2
+Fixed: the HUD could flicker with frame generation on Intel Arc when the resolution in the game is not the resolution of the screen. This is fixed for HDR on and off and for all three frame generations. Not tested on an Arc yet, reports are welcome.
+Fixed: Neural Rendering was skipped in the same case.
+The low values of the "XeLL Frame Limit" from 1.4.1 are confirmed to work on Intel Arc.
+Thanks to Krizzel87 for the tests on Intel Arc!
+
 ## 1.4.1
 Fixed: with XeSS FG on Intel Arc, low values of the "XeLL Frame Limit" were not always reached (72 at 3x gave 60). Below 50 rendered frames per second the mod now limits the frame rate itself. Not tested on an Arc yet, reports are welcome.
 Fixed: the FPS overlay was shown twice when the game runs below the resolution of the screen. Reports are welcome here too.

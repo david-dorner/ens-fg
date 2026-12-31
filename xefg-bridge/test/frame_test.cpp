@@ -14,6 +14,10 @@
 //   GAME=1: the picture reaches the back buffer as in the game: SDR a HUD pass that loads it, HDR a compute
 //     composite; the last one is read back and compared with what the game alone would show. PIC=<raw RGBA
 //     file, 2560x1440>: with that picture. HALF=1: depth and motion vectors in half the size
+//   STANDIN=1 (with GAME): the driver cannot scale. At the start and after every second rebuild the picture,
+//     here with UI, goes into a smaller image, which is stretched into the swap-chain's with black bars at
+//     the end of the frame. The mod's last image without UI is compared with what the same blit makes of ours.
+//     STANDIN=2: the picture is larger than the swap-chain's images
 //   SHOTS=n: photos of the window while it runs (<out.bmp>.shots: frame number, then the pixels)
 #include <algorithm>
 #include <execution>
@@ -52,7 +56,7 @@ static const uint32_t COMPOSITE[] = {
   X(vkCreateShaderModule) X(vkCreateDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkCreateComputePipelines)        \
       X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateSampler)              \
           X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdDispatch) X(vkCmdBeginRendering) X(vkCmdEndRendering) \
-              X(vkCmdCopyImageToBuffer)
+              X(vkCmdCopyImageToBuffer) X(vkCmdBlitImage)
 #define D(n) static PFN_##n n;
 FNS(D)
 static void die(const char* w, long c) {
@@ -66,6 +70,7 @@ static void die(const char* w, long c) {
     if (r_ < 0) die(#x, r_); \
   } while (0)
 static int W = 1280, H = 720;
+static const int BAR = 20;  // STANDIN: the black bars
 // DRAG: DXGI tells through a handle that an image was shown and the next one may come; the driver
 // waits for it in Vulkan as well. Each such handle is replaced by one that gets the signal later.
 static std::atomic<bool> creating;
@@ -387,6 +392,8 @@ int main(int c, char** v) {
       m, "ens_test_inputs");
   auto T_hud = (void (*)(void*, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t,
                          uint32_t))GetProcAddress(m, "ens_test_hud");
+  auto T_hudless = (uint64_t(*)(uint32_t*))GetProcAddress(m, "ens_test_hudless");
+  auto T_ui = (uint64_t(*)())GetProcAddress(m, "ens_test_ui");
   if (!T_in || !T_hud) printf("no test functions: output only\n");
   auto gipa = (PFN_vkGetInstanceProcAddr)GetProcAddress(m, "vkGetInstanceProcAddr");
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -482,7 +489,10 @@ int main(int c, char** v) {
   VkBool32 sup;
   vkGetPhysicalDeviceSurfaceSupportKHR(pd, 0, su, &sup);
   VkFormat bf = hdr ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_B8G8R8A8_UNORM;
-  Img hud{}, ui{}, al{}, dep{}, mv{}, lin{};
+  Img hud{}, ui{}, al{}, dep{}, mv{}, lin{}, stand{}, wantBig{}, wantUi{};
+  static const bool STANDIN = getenv("STANDIN");
+  bool ownScale = false;  // the picture goes into `stand`
+  int OW = W, OH = H;  // the swap-chain's size
   static const bool GAME = getenv("GAME"), HALF = getenv("HALF");
   VkImageView bv[16]{};
   auto buffer = [&](VkDeviceSize size, VkBufferUsageFlags usage, void** mapped) {
@@ -554,7 +564,7 @@ int main(int c, char** v) {
   auto rebuild = [&](int w, int h) {
     if (drag) vkQueueWaitIdle(q);  // like the game
     else vkDeviceWaitIdle(dev);
-    for (Img* g : {&hud, &ui, &al, &dep, &mv, &lin})
+    for (Img* g : {&hud, &ui, &al, &dep, &mv, &lin, &stand, &wantBig, &wantUi})
       if (g->i) {
         vkDestroyImageView(dev, g->v, 0);
         vkDestroyImage(dev, g->i, 0);
@@ -564,7 +574,12 @@ int main(int c, char** v) {
     for (auto& i : bv)
       if (i) vkDestroyImageView(dev, i, 0), i = 0;
     const bool scaled = SCALING && rebuilt % 2 == 1;
-    if (!scaled && (w != W || h != H)) SetWindowPos(hw, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ownScale = STANDIN && rebuilt % 2 == 0;
+    const bool above = STANDIN && *getenv("STANDIN") == '2';
+    const int ow = !ownScale ? w : above ? w * 3 / 5 : w * 3 / 2, oh = !ownScale ? h : (above ? h * 3 / 5 : h * 3 / 2) + 2 * BAR;
+    if (!scaled && (ow != OW || oh != OH)) SetWindowPos(hw, 0, 0, 0, ow, oh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    OW = ow;
+    OH = oh;
     W = w;
     H = h;
     bf = hdr ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_B8G8R8A8_UNORM;
@@ -583,7 +598,7 @@ int main(int c, char** v) {
     ci.minImageCount = 3;
     ci.imageFormat = bf;
     ci.imageColorSpace = hdr ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    ci.imageExtent = {(uint32_t)W, (uint32_t)H};
+    ci.imageExtent = {(uint32_t)OW, (uint32_t)OH};
     ci.imageArrayLayers = 1;
     ci.imageUsage = GAME ? 0x1f : 0x1e;
     ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -623,8 +638,14 @@ int main(int c, char** v) {
     VK(vkGetSwapchainImagesKHR(dev, sw, &n, 0));
     VK(vkGetSwapchainImagesKHR(dev, sw, &n, bb));
     ++rebuilt;
+    if (ownScale) {
+      stand = image(bf, 0x1f);
+      W = OW, H = OH;
+      wantBig = image(bf, 0xf), wantUi = image(VK_FORMAT_R8G8B8A8_UNORM, 0xf);
+      W = w, H = h;
+    }
     for (uint32_t i = 0; GAME && i < n; ++i) {
-      VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 0, 0, bb[i], VK_IMAGE_VIEW_TYPE_2D, bf, {}, {1, 0, 1, 0, 1}};
+      VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 0, 0, ownScale ? stand.i : bb[i], VK_IMAGE_VIEW_TYPE_2D, bf, {}, {1, 0, 1, 0, 1}};
       VK(vkCreateImageView(dev, &vc, 0, &bv[i]));
       if (!hdr) continue;
       const Constants k{1, 2, 200, 1, (uint32_t)W, (uint32_t)H, 1.f / W, 1.f / H, 1};
@@ -646,6 +667,8 @@ int main(int c, char** v) {
                                  VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
   VkCommandBuffer cb;
   VK(vkAllocateCommandBuffers(dev, &ca, &cb));
+  VkCommandBuffer cb2;
+  VK(vkAllocateCommandBuffers(dev, &ca, &cb2));
   VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, (VkDeviceSize)W * H * 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
   VkBuffer buf;
   VK(vkCreateBuffer(dev, &bc, 0, &buf));
@@ -679,7 +702,9 @@ int main(int c, char** v) {
   }
   uint16_t* half = 0;
   uint32_t* back = 0;
-  VkBuffer hbuf{}, rbuf{};
+  VkBuffer hbuf{}, rbuf{}, bigbuf{};
+  uint32_t* big = 0;
+  if (STANDIN) bigbuf = buffer((VkDeviceSize)(W * 3 / 2) * (H * 3 / 2 + 2 * BAR) * 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, (void**)&big);
   if (GAME) {
     hbuf = buffer((VkDeviceSize)W * H * 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, (void**)&half);
     rbuf = buffer((VkDeviceSize)W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, (void**)&back);
@@ -835,7 +860,9 @@ int main(int c, char** v) {
       r.imageExtent = {(uint32_t)W, (uint32_t)H, 1};
       VkClearColorValue none{};
       const VkImageSubresourceRange all{1, 0, 1, 0, 1};
-      barrier(cb, bb[ix], U, G);
+      const VkImage pic = ownScale ? stand.i : bb[ix];
+      VkBufferImageCopy withUi = r;
+      barrier(cb, pic, U, G);
       if (hdr) {
         std::for_each(std::execution::par, rows.begin(), rows.begin() + H, [&](int y) {
           for (int i = y * W; i < (y + 1) * W; ++i)
@@ -847,17 +874,19 @@ int main(int c, char** v) {
         barrier(cb, lin.i, U, G);
         vkCmdCopyBufferToImage(cb, hbuf, lin.i, G, 1, &r);
         barrier(cb, lin.i, G, RO);
-        vkCmdClearColorImage(cb, ui.i, G, &none, 1, &all);
+        withUi.bufferOffset = (VkDeviceSize)W * H * 8;
+        if (STANDIN) vkCmdCopyBufferToImage(cb, buf, ui.i, G, 1, &withUi);
+        else vkCmdClearColorImage(cb, ui.i, G, &none, 1, &all);
         barrier(cb, ui.i, G, RO);
         const uint32_t at = 256;
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cpipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cpl, 0, 1, &cset[ix], 1, &at);
         vkCmdDispatch(cb, (W + 7) / 8, (H + 7) / 8, 1);
-        barrier(cb, bb[ix], G, G);
+        barrier(cb, pic, G, G);
       } else {
         r.bufferOffset = (VkDeviceSize)W * H * 4;  // the picture without UI
-        vkCmdCopyBufferToImage(cb, buf, bb[ix], G, 1, &r);
-        barrier(cb, bb[ix], G, CA);
+        vkCmdCopyBufferToImage(cb, buf, pic, G, 1, &r);
+        barrier(cb, pic, G, CA);
         VkRenderingAttachmentInfo at{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         at.imageView = bv[ix];
         at.imageLayout = CA;
@@ -869,20 +898,79 @@ int main(int c, char** v) {
         ri.pColorAttachments = &at;
         vkCmdBeginRendering(cb, &ri);
         vkCmdEndRendering(cb);
-        barrier(cb, bb[ix], CA, G);
+        barrier(cb, pic, CA, G);
+        if (STANDIN) vkCmdCopyBufferToImage(cb, buf, pic, G, 1, &withUi), barrier(cb, pic, G, G);
       }
       if (fr == N - 1) {
         r.bufferOffset = 0;
-        vkCmdCopyImageToBuffer(cb, bb[ix], G, rbuf, 1, &r);
+        vkCmdCopyImageToBuffer(cb, pic, G, rbuf, 1, &r);
       }
-      barrier(cb, bb[ix], G, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+      barrier(cb, pic, G, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
     if (T_hud && tag != "none")
       T_hud(cb, (uint64_t)hud.i, (uint64_t)hud.v, bf, G, tag == "rgba" ? (uint64_t)ui.i : 0,
             tag == "rgba" ? (uint64_t)ui.v : 0, W, H);
     VK(vkEndCommandBuffer(cb));
+    bool hudless = false, bigUi = false;
+    if (ownScale) {  // as the game: a command buffer of its own after the frame's
+      const auto P = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, S = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, T = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      vkBeginCommandBuffer(cb2, &bi);
+      barrier(cb2, stand.i, P, S);
+      barrier(cb2, bb[ix], U, T);
+      VkImageBlit bl{{1, 0, 0, 1}, {{0, 0, 0}, {W, H, 1}}, {1, 0, 0, 1}, {{0, BAR, 0}, {OW, OH - BAR, 1}}};
+      vkCmdBlitImage(cb2, stand.i, S, bb[ix], T, 1, &bl, VK_FILTER_LINEAR);
+      barrier(cb2, stand.i, S, P);
+      barrier(cb2, bb[ix], T, P);
+      uint32_t layout = 0;
+      const VkImage mod = fr == N - 1 && T_hudless ? (VkImage)T_hudless(&layout) : 0;
+      if (mod) {
+        hudless = true;
+        VkClearColorValue black{};
+        black.float32[3] = 1;
+        const VkImageSubresourceRange all{1, 0, 1, 0, 1};
+        barrier(cb2, wantBig.i, U, G);
+        vkCmdClearColorImage(cb2, wantBig.i, G, &black, 1, &all);
+        barrier(cb2, wantBig.i, G, G);
+        vkCmdBlitImage(cb2, hud.i, G, wantBig.i, G, 1, &bl, VK_FILTER_LINEAR);
+        barrier(cb2, wantBig.i, G, G);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {1, 0, 0, 1};
+        r.imageExtent = {(uint32_t)OW, (uint32_t)OH, 1};
+        vkCmdCopyImageToBuffer(cb2, wantBig.i, G, bigbuf, 1, &r);
+        r.bufferOffset = (VkDeviceSize)OW * OH * 4;
+        const auto L = (VkImageLayout)layout;
+        barrier(cb2, mod, L, S);
+        vkCmdCopyImageToBuffer(cb2, mod, S, bigbuf, 1, &r);
+        barrier(cb2, mod, S, L);
+        const VkImage modUi = hdr && T_ui ? (VkImage)T_ui() : 0;
+        if (modUi) {
+          bigUi = true;
+          const auto RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+          VkClearColorValue none{};
+          barrier(cb2, wantUi.i, U, G);
+          vkCmdClearColorImage(cb2, wantUi.i, G, &none, 1, &all);
+          barrier(cb2, wantUi.i, G, G);
+          barrier(cb2, ui.i, RO, S);
+          vkCmdBlitImage(cb2, ui.i, S, wantUi.i, G, 1, &bl, VK_FILTER_LINEAR);
+          barrier(cb2, ui.i, S, RO);
+          barrier(cb2, wantUi.i, G, G);
+          r.bufferOffset = (VkDeviceSize)OW * OH * 8;
+          vkCmdCopyImageToBuffer(cb2, wantUi.i, G, bigbuf, 1, &r);
+          r.bufferOffset = (VkDeviceSize)OW * OH * 12;
+          barrier(cb2, modUi, RO, S);
+          vkCmdCopyImageToBuffer(cb2, modUi, S, bigbuf, 1, &r);
+          barrier(cb2, modUi, S, RO);
+        }
+      }
+      VK(vkEndCommandBuffer(cb2));
+    }
     VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo sb{VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 1, &acq[fr % 4], &st, 1, &cb, 1, &don[ix % 8]};
+    if (ownScale) {
+      sb.signalSemaphoreCount = 0;
+      VK(vkQueueSubmit(q, 1, &sb, 0));
+      sb = {VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 0, 0, 0, 1, &cb2, 1, &don[ix % 8]};
+    }
     VK(vkQueueSubmit(q, 1, &sb, 0));
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, 0, 1, &don[ix % 8], 1, &sw, &ix};
     VkResult pr_ = vkQueuePresentKHR(q, &pi);
@@ -900,6 +988,28 @@ int main(int c, char** v) {
           most = d > most ? d : most;
         }
       printf("change: %.2f of %d, at most %d\n", sum / (W * H * 3.0), (1 << bits) - 1, most);
+      if (ownScale && !hudless) printf("stretched: nothing\n");
+      if (hudless) {
+        sum = most = 0;
+        int bars = 0;
+        for (int i = 0; i < OW * OH; ++i)
+          for (int j = 0; j < 3; ++j) {
+            const int a = big[OW * OH + i] >> (bits * j) & ((1 << bits) - 1), b = big[i] >> (bits * j) & ((1 << bits) - 1), d = abs(a - b);
+            sum += d;
+            most = d > most ? d : most;
+            if (a && (i < OW * BAR || i >= OW * (OH - BAR))) ++bars;
+          }
+        if (bigUi) {
+          int off = 0, seen = 0;
+          for (int i = 0; i < OW * OH * 4; ++i) {
+            const int a = ((uint8_t*)(big + OW * OH * 3))[i], b = ((uint8_t*)(big + OW * OH * 2))[i];
+            off = std::max(off, abs(a - b));
+            seen += b != 0;
+          }
+          printf("stretched UI: at most %d off, %s\n", off, seen ? "not empty" : "EMPTY");
+        }
+        printf("stretched: %dx%d, off by %.2f, at most %d, %d in the bars\n", OW, OH, sum / (OW * OH * 3.0), most, bars);
+      }
       if (FILE* f = fopen((out + ".raw").c_str(), "wb")) fwrite(back, 4, W * H, f), fclose(f);
       if (FILE* f = fopen((out + ".game.raw").c_str(), "wb")) fwrite(map + W * H, 4, W * H, f), fclose(f);
     }
